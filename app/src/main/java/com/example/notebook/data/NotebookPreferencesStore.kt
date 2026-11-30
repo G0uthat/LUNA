@@ -106,6 +106,14 @@ class NotebookPreferencesStore(context: Context) {
             }
             prefs[KEY_FAVORITE_FONTS] = next.joinToString("|")
         }
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("favorite_fonts")
+    }
+
+    suspend fun replaceFavoriteFontIds(fontIds: List<String>) {
+        val clean = fontIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_FAVORITE_FONTS)
+        dataStore.edit { prefs ->
+            prefs[KEY_FAVORITE_FONTS] = clean.joinToString("|")
+        }
     }
 
     suspend fun recordRecentFont(fontId: String) {

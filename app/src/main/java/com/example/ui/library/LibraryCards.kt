@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -161,6 +162,7 @@ internal fun rememberDecodedCoverBitmap(
 @Composable
 internal fun SteamCoverBookTile(
     doc: LibraryDocumentItem,
+    isFavorite: Boolean = false,
     onOpen: () -> Unit,
     onLongPress: () -> Unit
 ) {
@@ -243,6 +245,25 @@ internal fun SteamCoverBookTile(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (isFavorite) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(9.dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.58f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Star,
+                        contentDescription = "Favorito",
+                        tint = Color(0xFFFACC15),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
 
             // Sleek reading progress strip along bottom of poster

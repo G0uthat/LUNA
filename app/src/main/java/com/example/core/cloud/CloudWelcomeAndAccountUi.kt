@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Devices
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.TabletMac
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -76,11 +78,14 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -722,92 +727,18 @@ fun CloudMyAccountDialog(
                     }
                 )
 
-                // Connected Devices (up to 5)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(AccountCardShape)
-                        .background(palette.surfaceAlt.copy(alpha = 0.5f))
-                        .border(1.dp, palette.border, AccountCardShape)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Rounded.Devices, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = "Dispositivos (${state.connectedDevices.size}/${CloudPublicConfig.MAX_SYNC_DEVICES})",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.ink
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = deviceNameDraft,
-                            onValueChange = { deviceNameDraft = it },
-                            label = { Text("Nombre de este dispositivo") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                accountManager.updateCurrentDeviceName(deviceNameDraft)
-                                localFeedback = "Nombre de dispositivo actualizado"
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text("Guardar")
-                        }
-                    }
-
-                    for (dev in state.connectedDevices) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(palette.surface)
-                                .border(1.dp, palette.border, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = dev.deviceName + if (dev.isCurrentDevice) " (Este dispositivo)" else "",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${dev.platform} · Último uso: ${dateFmt.format(Date(dev.lastActiveAtMs))}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkMuted
-                                )
-                            }
-                            if (!dev.isCurrentDevice) {
-                                TextButton(onClick = { accountManager.removeDevice(dev.deviceId) }) {
-                                    Text("Quitar", color = Color(0xFFE11D48), fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
+                ConnectedDevicesCard(
+                    devices = state.connectedDevices,
+                    currentDeviceNameDraft = deviceNameDraft,
+                    onDeviceNameDraftChange = { deviceNameDraft = it },
+                    onSaveCurrentDeviceName = {
+                        accountManager.updateCurrentDeviceName(deviceNameDraft)
+                        localFeedback = "Nombre de dispositivo actualizado"
+                    },
+                    onRemoveDevice = { devId -> accountManager.removeDevice(devId) },
+                    dateFmt = dateFmt,
+                    testTagPrefix = "my_account"
+                )
 
                 // Sign out & Disconnect/Wipe controls
                 Row(
@@ -968,6 +899,171 @@ fun CloudMyAccountDialog(
 }
 
 @Composable
+fun rememberSyncClockTickMs(enabled: Boolean): Long {
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(enabled) {
+        if (!enabled) return@LaunchedEffect
+        nowMs = System.currentTimeMillis()
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    return nowMs
+}
+
+@Composable
+fun ConnectedDevicesCard(
+    devices: List<CloudDeviceInfo>,
+    currentDeviceNameDraft: String,
+    onDeviceNameDraftChange: (String) -> Unit,
+    onSaveCurrentDeviceName: () -> Unit,
+    onRemoveDevice: (String) -> Unit,
+    dateFmt: SimpleDateFormat = remember { SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()) },
+    testTagPrefix: String = "devices"
+) {
+    val palette = LocalFolioPalette.current
+    val reachedLimit = devices.size >= CloudPublicConfig.MAX_SYNC_DEVICES
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AccountCardShape)
+            .background(palette.surfaceAlt.copy(alpha = 0.55f))
+            .border(1.dp, palette.border, AccountCardShape)
+            .padding(14.dp)
+            .testTag("${testTagPrefix}_connected_devices_card"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Rounded.Devices, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                Text(
+                    text = "Dispositivos conectados (${devices.size}/${CloudPublicConfig.MAX_SYNC_DEVICES})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.ink
+                )
+            }
+        }
+
+        if (reachedLimit) {
+            Text(
+                text = "Límite máximo de ${CloudPublicConfig.MAX_SYNC_DEVICES} dispositivos alcanzado. Puedes quitar uno antiguo para liberar espacio.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFFD97706),
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = currentDeviceNameDraft,
+                onValueChange = onDeviceNameDraftChange,
+                label = { Text("Nombre de este dispositivo") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = onSaveCurrentDeviceName,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("Guardar")
+            }
+        }
+
+        for (dev in devices) {
+            val lowerPlat = "${dev.platform} ${dev.deviceName}".lowercase()
+            val devIcon = when {
+                lowerPlat.contains("windows") || lowerPlat.contains("mac") || lowerPlat.contains("linux") || lowerPlat.contains("pc") ->
+                    Icons.Rounded.Computer
+                lowerPlat.contains("ipad") || lowerPlat.contains("tablet") ->
+                    Icons.Rounded.TabletMac
+                else -> Icons.Rounded.Smartphone
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.surface)
+                    .border(
+                        width = if (dev.isCurrentDevice) 1.2.dp else 1.dp,
+                        color = if (dev.isCurrentDevice) palette.accent.copy(alpha = 0.5f) else palette.border,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+                    .testTag("${testTagPrefix}_device_row_${dev.deviceId}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Icon(devIcon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = dev.deviceName,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (dev.isCurrentDevice) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(palette.accentSoft)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "Este dispositivo",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = palette.accent
+                                )
+                            }
+                        }
+                    }
+                    val verLabel = dev.appVersion.ifBlank { CloudPublicConfig.APP_BETA_VERSION }
+                    val lastUse = if (dev.lastActiveAtMs > 0L) dateFmt.format(Date(dev.lastActiveAtMs)) else "Reciente"
+                    Text(
+                        text = "${dev.platform} · $verLabel · Último uso: $lastUse",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!dev.isCurrentDevice) {
+                    TextButton(
+                        onClick = { onRemoveDevice(dev.deviceId) },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("Quitar", color = Color(0xFFE11D48), fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CloudSyncSectionCard(
     accountManager: CloudAccountManager,
     state: CloudAccountUiState,
@@ -975,12 +1071,16 @@ private fun CloudSyncSectionCard(
     onSyncClicked: () -> Unit
 ) {
     val palette = LocalFolioPalette.current
+    val clockNowMs = rememberSyncClockTickMs(enabled = state.isSignedIn)
+    val relativeSyncText = remember(state.lastSyncedAtMs, clockNowMs) {
+        formatRelativeSyncTime(state.lastSyncedAtMs, clockNowMs)
+    }
     val statusTitle = when (state.syncButtonState) {
         CloudSyncButtonState.DISABLED_OFFLINE_ACCOUNT -> "Sincronización en pausa"
-        CloudSyncButtonState.SYNCED -> "Sincronizado"
+        CloudSyncButtonState.SYNCED -> relativeSyncText
         CloudSyncButtonState.SYNCING -> "Sincronizando…"
         CloudSyncButtonState.PENDING -> "Cambios pendientes"
-        CloudSyncButtonState.ERROR -> "Atención en la sincronización"
+        CloudSyncButtonState.ERROR -> "Error al sincronizar"
         CloudSyncButtonState.NO_INTERNET -> "Sin conexión a internet"
     }
     val statusSubtitle = when (state.syncButtonState) {

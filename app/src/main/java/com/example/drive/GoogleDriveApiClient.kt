@@ -126,14 +126,16 @@ class GoogleDriveApiClient(
     suspend fun listFolderPage(
         folderId: String,
         pageToken: String? = null,
-        pageSize: Int = 50
+        pageSize: Int = 50,
+        spaces: String = if (folderId == "appDataFolder") "appDataFolder" else "drive"
     ): RemoteDrivePage = withContext(Dispatchers.IO) {
-        if (!DriveFolderLinkParser.isValidDriveId(folderId)) {
+        if (folderId != "appDataFolder" && folderId != "root" && !DriveFolderLinkParser.isValidDriveId(folderId)) {
             throw DriveApiException(400, "ID de carpeta inválido.")
         }
         executeWithRetry(requireWrite = false) { authHeader, apiKey ->
             val urlBuilder = "$DRIVE_API_BASE/files".toHttpUrl().newBuilder()
                 .addQueryParameter("q", "'$folderId' in parents and trashed = false")
+                .addQueryParameter("spaces", spaces)
                 .addQueryParameter(
                     "fields",
                     "nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum,thumbnailLink,parents)"
@@ -194,12 +196,14 @@ class GoogleDriveApiClient(
         parentId: String,
         name: String,
         mimeType: String? = null,
-        lumaRole: String? = null
+        lumaRole: String? = null,
+        spaces: String = if (parentId == "appDataFolder") "appDataFolder" else "drive"
     ): RemoteDriveFile? = withContext(Dispatchers.IO) {
         executeWithRetry(requireWrite = false) { authHeader, _ ->
             fun queryOne(q: String): RemoteDriveFile? {
                 val url = "$DRIVE_API_BASE/files".toHttpUrl().newBuilder()
                     .addQueryParameter("q", q)
+                    .addQueryParameter("spaces", spaces)
                     .addQueryParameter(
                         "fields",
                         "files(id,name,mimeType,size,modifiedTime,md5Checksum,thumbnailLink,parents,appProperties)"
@@ -351,10 +355,17 @@ class GoogleDriveApiClient(
         parentId: String,
         lumaRole: String,
         jsonContent: String,
-        existingFileId: String? = null
+        existingFileId: String? = null,
+        spaces: String = if (parentId == "appDataFolder") "appDataFolder" else "drive"
     ): RemoteDriveFile = withContext(Dispatchers.IO) {
         val targetId = existingFileId?.takeIf { DriveFolderLinkParser.isValidDriveId(it) }
-            ?: findItemInParent(parentId = parentId, name = name, mimeType = "application/json", lumaRole = lumaRole)?.id
+            ?: findItemInParent(
+                parentId = parentId,
+                name = name,
+                mimeType = "application/json",
+                lumaRole = lumaRole,
+                spaces = spaces
+            )?.id
         val bytes = jsonContent.toByteArray(Charsets.UTF_8)
         executeWithRetry(requireWrite = true) { authHeader, _ ->
             val meta = JSONObject().apply {

@@ -1,5 +1,8 @@
 package com.example.drive
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -70,6 +74,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.cloud.CloudAccountManager
 import com.example.core.cloud.CloudSyncButtonState
 import com.example.core.cloud.CloudSyncStatusButton
+import com.example.core.cloud.ConnectedDevicesCard
+import com.example.core.cloud.formatRelativeSyncTime
+import com.example.core.cloud.rememberSyncClockTickMs
 import com.example.ui.components.LumaDropdownHeader
 import com.example.ui.components.LumaFloatingDropdownDialog
 import com.example.ui.components.TactileButton
@@ -105,6 +112,13 @@ fun DriveSourcesSettingsContent(
     var authFeedback by remember { mutableStateOf<String?>(null) }
     var migrationTargetSource by remember { mutableStateOf<DriveSourceEntity?>(null) }
     var isMigratingSource by remember { mutableStateOf(false) }
+    var deviceNameDraft by remember(cloudState.currentDeviceName) {
+        mutableStateOf(cloudState.currentDeviceName)
+    }
+    val clockNowMs = rememberSyncClockTickMs(enabled = auth.isSignedIn)
+    val relativeSyncText = remember(cloudState.lastSyncedAtMs, clockNowMs) {
+        formatRelativeSyncTime(cloudState.lastSyncedAtMs, clockNowMs)
+    }
 
     val legacySources = remember(sources, workspace) {
         sources.filter { !workspace.isManagedWorkspaceFolder(it.folderId) }
@@ -550,7 +564,7 @@ fun DriveSourcesSettingsContent(
                         } else {
                             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text("Sincronizar", fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text("Sincronizar ahora", fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
                 }
@@ -600,12 +614,12 @@ fun DriveSourcesSettingsContent(
                             CloudSyncButtonState.SYNCING -> "Sincronizando con Google Drive…"
                             CloudSyncButtonState.PENDING -> "Cambios pendientes de respaldo"
                             CloudSyncButtonState.NO_INTERNET -> "Sin internet · En cola local"
-                            CloudSyncButtonState.ERROR -> "Error en la última sincronización"
-                            CloudSyncButtonState.SYNCED -> "Sincronizado con tu nube"
+                            CloudSyncButtonState.ERROR -> "Error al sincronizar"
+                            CloudSyncButtonState.SYNCED -> relativeSyncText
                         },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = palette.inkMuted
+                        color = if (cloudState.syncButtonState == CloudSyncButtonState.ERROR) Color(0xFFE11D48) else palette.inkMuted
                     )
                 }
             }
@@ -651,6 +665,69 @@ fun DriveSourcesSettingsContent(
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.inkMuted
+            )
+            if (syncControlsEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TactileButton(
+                        onClick = {
+                            scope.launch {
+                                authFeedback = null
+                                cloudAccountManager.triggerSyncNow()
+                            }
+                        },
+                        enabled = cloudState.syncButtonState != CloudSyncButtonState.SYNCING && !workspace.isProvisioning,
+                        cornerRadius = 12.dp,
+                        lipDepth = 2.dp,
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .heightIn(min = 48.dp)
+                            .testTag("drive_sync_now_card_btn")
+                    ) {
+                        Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (cloudState.syncButtonState == CloudSyncButtonState.SYNCING) "Sincronizando…" else "Sincronizar ahora",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(
+                                ClipData.newPlainText("Luma Sync Logs", cloudAccountManager.exportErrorLogsText())
+                            )
+                            Toast.makeText(context, "Logs de sincronización copiados", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .heightIn(min = 48.dp)
+                            .testTag("drive_copy_logs_btn")
+                    ) {
+                        Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Logs", maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        // 3b. Connected Devices (up to 5: PC + Android mobile, etc.)
+        if (auth.isSignedIn) {
+            ConnectedDevicesCard(
+                devices = cloudState.connectedDevices,
+                currentDeviceNameDraft = deviceNameDraft,
+                onDeviceNameDraftChange = { deviceNameDraft = it },
+                onSaveCurrentDeviceName = {
+                    cloudAccountManager.updateCurrentDeviceName(deviceNameDraft)
+                    Toast.makeText(context, "Nombre de dispositivo guardado", Toast.LENGTH_SHORT).show()
+                },
+                onRemoveDevice = { devId -> cloudAccountManager.removeDevice(devId) },
+                testTagPrefix = "drive_settings"
             )
         }
 

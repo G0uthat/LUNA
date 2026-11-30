@@ -55,6 +55,7 @@ class NotebookRepository(
                 backgroundColor = backgroundColor
             )
         )
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_create")
         notebookId
     }
 
@@ -114,6 +115,7 @@ class NotebookRepository(
             }
             dao.insertPages(pages)
         }
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_create_pdf")
         notebookId
     }
 
@@ -173,6 +175,7 @@ class NotebookRepository(
                 )
             )
         }
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_create_image")
         notebookId
     }
 
@@ -253,6 +256,7 @@ class NotebookRepository(
                 )
             )
         }
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_create_images")
         notebookId
     }
 
@@ -273,6 +277,7 @@ class NotebookRepository(
         )
         val id = dao.insertPage(page)
         dao.touchNotebook(notebookId)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_add_page")
         page.copy(id = id)
     }
 
@@ -286,6 +291,7 @@ class NotebookRepository(
             val copy = sourcePage.copy(id = 0, pageIndex = insertAt, thumbnailPath = "")
             val newId = dao.insertPage(copy)
             dao.touchNotebook(notebookId)
+            com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_duplicate_page")
             copy.copy(id = newId)
         }
 
@@ -300,6 +306,7 @@ class NotebookRepository(
             }
         }
         dao.touchNotebook(notebookId)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_delete_page")
     }
 
     suspend fun movePage(notebookId: Long, fromIndex: Int, toIndex: Int) = withContext(Dispatchers.IO) {
@@ -313,6 +320,7 @@ class NotebookRepository(
             }
         }
         dao.touchNotebook(notebookId)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_move_page")
     }
 
     suspend fun savePageContent(
@@ -322,6 +330,7 @@ class NotebookRepository(
         schemaVersion: Int = NotebookPageEntity.CURRENT_CONTENT_SCHEMA_VERSION
     ) = withContext(Dispatchers.IO) {
         dao.savePageContentAtomic(notebookId, pageId, contentJson, schemaVersion)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_content")
     }
 
     suspend fun savePageThumbnail(notebookId: Long, pageId: Long, isFirstPage: Boolean, thumbnailAbsPath: String) =
@@ -339,10 +348,12 @@ class NotebookRepository(
     ) = withContext(Dispatchers.IO) {
         dao.updatePageBackground(pageId, backgroundType.name, backgroundColor, backgroundAssetPath)
         dao.touchNotebook(notebookId)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_background")
     }
 
     suspend fun updateNotebookTemplate(notebookId: Long, template: NotebookPageTemplate) = withContext(Dispatchers.IO) {
         dao.updateNotebookTemplate(notebookId, template.name)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_template")
     }
 
     suspend fun updateNotebookPageSize(notebookId: Long, widthPx: Int, heightPx: Int) = withContext(Dispatchers.IO) {
@@ -351,17 +362,26 @@ class NotebookRepository(
             widthPx = widthPx.coerceIn(600, 2400),
             heightPx = heightPx.coerceIn(600, 2600)
         )
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_size")
     }
 
     suspend fun renameNotebook(notebookId: Long, newTitle: String) = withContext(Dispatchers.IO) {
         val clean = newTitle.trim()
         if (clean.isEmpty()) return@withContext
         dao.renameNotebook(notebookId, clean)
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_rename")
     }
 
     suspend fun deleteNotebook(notebookId: Long) = withContext(Dispatchers.IO) {
+        val existing = dao.getNotebook(notebookId)
         dao.deleteNotebook(notebookId)
         NotebookAssetStore.deleteNotebookFiles(appContext, notebookId)
+        if (existing != null) {
+            com.example.drive.DriveSecureVault(appContext).recordDeletedNotebook(
+                com.example.core.cloud.LumaSyncedNotebook.buildSyncKey(existing.title)
+            )
+        }
+        com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("notebook_delete")
     }
 
     suspend fun importAssetToNotebook(notebookId: Long, uri: Uri): ImportedAssetResult? =

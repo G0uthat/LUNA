@@ -217,11 +217,19 @@ class GoogleDriveAuthManager(
                 val json = JSONObject(raw)
                 val accessToken = json.optString("access_token")
                 val refreshToken = json.optString("refresh_token").takeIf { it.isNotBlank() }
+                val idToken = json.optString("id_token")
                 val expiresIn = json.optLong("expires_in", 3600L)
                 if (accessToken.isBlank()) {
                     return Result.failure(DriveApiException(500, "Google no devolvió token de acceso.", isAuthError = true))
                 }
-                val email = fetchTokenEmail(accessToken) ?: "Cuenta de Google conectada"
+                val email = fetchTokenEmail(accessToken)
+                    ?: extractEmailFromIdToken(idToken)
+                    ?: vault.getAccountEmail().takeIf { it.isNotBlank() }
+                    ?: "Cuenta de Google conectada"
+                Log.i(
+                    TAG,
+                    "OAuth token exchange succeeded: email=$email, expiresIn=${expiresIn}s, hasRefresh=${refreshToken != null}"
+                )
                 vault.saveOAuthTokens(
                     accessToken = accessToken,
                     refreshToken = refreshToken,
@@ -231,6 +239,7 @@ class GoogleDriveAuthManager(
                 Result.success(email)
             }
         } catch (e: IOException) {
+            Log.e(TAG, "OAuth token exchange network failure: ${e.message}")
             Result.failure(
                 DriveApiException(0, "Sin conexión a internet para completar el inicio de sesión.", isOffline = true, cause = e)
             )
@@ -260,6 +269,7 @@ class GoogleDriveAuthManager(
             if (!forceRefresh && rechecked.isNotBlank() && vault.getTokenExpiresAtMs() - System.currentTimeMillis() > TOKEN_SAFETY_WINDOW_MS) {
                 return@withLock rechecked
             }
+            Log.d(TAG, "Refreshing Google OAuth access token...")
             val body = FormBody.Builder()
                 .add("client_id", clientId)
                 .add("refresh_token", refreshToken)
@@ -270,23 +280,28 @@ class GoogleDriveAuthManager(
                 httpClient.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        if (resp.code == 400 || resp.code == 401) {
+                        val errCode = runCatching { JSONObject(raw).optString("error") }.getOrDefault("")
+                        Log.w(TAG, "OAuth refresh failed: http=${resp.code}, error=$errCode")
+                        if ((resp.code == 400 || resp.code == 401) && errCode == "invalid_grant") {
                             vault.clearAuthTokens()
                         }
                         return@withLock null
                     }
                     val json = JSONObject(raw)
                     val freshToken = json.optString("access_token")
+                    val rotatedRefresh = json.optString("refresh_token").takeIf { it.isNotBlank() } ?: refreshToken
                     val expiresIn = json.optLong("expires_in", 3600L)
                     if (freshToken.isBlank()) return@withLock null
+                    Log.i(TAG, "OAuth access token refreshed cleanly (expiresIn=${expiresIn}s)")
                     vault.saveOAuthTokens(
                         accessToken = freshToken,
-                        refreshToken = refreshToken,
+                        refreshToken = rotatedRefresh,
                         expiresInSec = expiresIn
                     )
                     freshToken
                 }
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                Log.w(TAG, "OAuth refresh network error: ${e.message}")
                 null
             }
         }
@@ -314,8 +329,19 @@ class GoogleDriveAuthManager(
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val json = JSONObject(resp.body?.string().orEmpty())
-                json.optString("email").takeIf { it.isNotBlank() } ?: "Cuenta de Google"
+                json.optString("email").takeIf { it.isNotBlank() }
             }
+        }.getOrNull()
+    }
+
+    private fun extractEmailFromIdToken(idToken: String): String? {
+        if (idToken.isBlank()) return null
+        val parts = idToken.split('.')
+        if (parts.size < 2) return null
+        return runCatching {
+            val payloadBytes = Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            val payloadJson = JSONObject(String(payloadBytes, Charsets.UTF_8))
+            payloadJson.optString("email").takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 

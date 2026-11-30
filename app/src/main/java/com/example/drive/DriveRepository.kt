@@ -76,10 +76,9 @@ class DriveRepository private constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val db = FolioDatabase.getInstance(appContext)
     private val driveDao = db.driveDao()
-    private val folioRepository = FolioRepository(db.folioDao())
-    private val notebookRepository = NotebookRepository(appContext, db.notebookDao())
-
     val vault = DriveSecureVault(appContext)
+    private val folioRepository = FolioRepository(db.folioDao(), vault)
+    private val notebookRepository = NotebookRepository(appContext, db.notebookDao())
     val authManager = if (customHttpClient != null) {
         GoogleDriveAuthManager(appContext, vault, customHttpClient)
     } else {
@@ -129,6 +128,12 @@ class DriveRepository private constructor(
     private val _workspaceError = MutableStateFlow<String?>(null)
     @Volatile
     private var lastVerifiedWorkspaceSessionMs: Long = 0L
+
+    @Volatile
+    var onLocalBookImportedCallback: (suspend (Long) -> Unit)? = null
+
+    @Volatile
+    var profileSyncCoordinator: (suspend (String) -> Unit)? = null
 
     val workspaceState: StateFlow<LumaDriveWorkspaceState> = combine(
         vault.workspaceSnapshot,
@@ -182,6 +187,7 @@ class DriveRepository private constructor(
             if (ws != null) {
                 syncSeriesAndConfigMetadata(ws)
             }
+            runCatching { profileSyncCoordinator?.invoke("oauth_login") }
             refreshAllEnabledSources()
             processSyncQueue()
         }.onFailure { err ->
@@ -357,17 +363,22 @@ class DriveRepository private constructor(
                             }
                             existingConfig
                         } else {
-                            val now = System.currentTimeMillis()
                             val prefs = PreferencesRepository.getInstance(appContext).awaitInitialPreferences()
-                            val json = encodeConfigJson(prefs, vault.getSyncMode(), updatedAtMs = now)
+                            val syncMode = vault.getSyncMode()
+                            val isFactoryDefaults = prefs == com.example.data.model.ReaderPreferences() &&
+                                syncMode == DriveSyncMode.WIFI_ONLY
+                            val initTs = if (isFactoryDefaults) 0L else System.currentTimeMillis()
+                            val json = encodeConfigJson(prefs, syncMode, updatedAtMs = initTs)
                             val created = apiClient.upsertJsonFile(
                                 name = CloudPublicConfig.LUMA_CONFIG_FILE_NAME,
                                 parentId = rootFolder.folderId,
                                 lumaRole = ROLE_CONFIG,
                                 jsonContent = json
                             )
-                            vault.setConfigUpdatedAtMs(now)
-                            vault.setLastSyncedConfigHash(computeConfigPayloadHash(prefs, vault.getSyncMode()))
+                            if (initTs > 0L) {
+                                vault.setConfigUpdatedAtMs(initTs)
+                            }
+                            vault.setLastSyncedConfigHash(computeConfigPayloadHash(prefs, syncMode))
                             created
                         }
 
@@ -1153,6 +1164,7 @@ class DriveRepository private constructor(
                         lastError = ""
                     )
                 )
+                runCatching { onLocalBookImportedCallback?.invoke(docId) }
                 return DriveOpenTarget.OpenDocument(docId)
             }
         }
@@ -1608,6 +1620,7 @@ class DriveRepository private constructor(
             if (ws != null) {
                 syncSeriesAndConfigMetadata(ws)
             }
+            runCatching { profileSyncCoordinator?.invoke("manual_sync") }
             refreshAllEnabledSources()
         } finally {
             _isSyncing.value = false
@@ -1907,7 +1920,7 @@ class DriveRepository private constructor(
             return digest.joinToString("") { "%02x".format(it) }
         }
 
-        private fun buildConfigPayloadObject(
+        internal fun buildConfigPayloadObject(
             prefs: ReaderPreferences,
             syncMode: DriveSyncMode
         ): JSONObject {

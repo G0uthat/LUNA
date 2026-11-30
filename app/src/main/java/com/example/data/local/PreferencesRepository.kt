@@ -242,6 +242,7 @@ class PreferencesRepository private constructor(private val appContext: Context)
                 writeChangedKeys(prefs, base, target)
             }
             lastPersisted = target
+            com.example.core.cloud.LumaCloudSyncBus.notifyLocalMutation("preferences")
         }
     }
 

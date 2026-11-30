@@ -203,6 +203,9 @@ interface DriveDao {
     @Query("SELECT * FROM drive_files ORDER BY CASE WHEN mimeType = 'application/vnd.google-apps.folder' THEN 0 ELSE 1 END, modifiedTimeMs DESC")
     fun observeAllFiles(): Flow<List<DriveFileEntity>>
 
+    @Query("SELECT * FROM drive_files ORDER BY modifiedTimeMs DESC")
+    suspend fun getAllFilesOnce(): List<DriveFileEntity>
+
     @Query("SELECT * FROM drive_files WHERE sourceId = :sourceId AND parentFolderId = :parentFolderId ORDER BY CASE WHEN mimeType = 'application/vnd.google-apps.folder' THEN 0 ELSE 1 END, modifiedTimeMs DESC")
     fun observeFolderFiles(sourceId: Long, parentFolderId: String): Flow<List<DriveFileEntity>>
 

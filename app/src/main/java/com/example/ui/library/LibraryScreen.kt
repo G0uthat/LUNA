@@ -997,8 +997,12 @@ fun LibraryScreen(
                                                 placementSpec = motion.glideSpring()
                                             )
                                         ) {
+                                            val favKey = remember(doc.title, doc.format) {
+                                                com.example.core.cloud.LumaSyncedBook.buildSyncKey(doc.title, doc.format)
+                                            }
                                             SteamCoverBookTile(
                                                 doc = doc,
+                                                isFavorite = favKey in cloudUiState.favoriteBookKeys,
                                                 onOpen = { onOpenDocument(doc.id) },
                                                 onLongPress = { optionsBook = doc }
                                             )
@@ -1275,8 +1279,12 @@ fun LibraryScreen(
                                         placementSpec = motion.glideSpring()
                                     )
                                 ) {
+                                    val favKey = remember(doc.title, doc.format) {
+                                        com.example.core.cloud.LumaSyncedBook.buildSyncKey(doc.title, doc.format)
+                                    }
                                     SteamCoverBookTile(
                                         doc = doc,
+                                        isFavorite = favKey in cloudUiState.favoriteBookKeys,
                                         onOpen = { onOpenDocument(doc.id) },
                                         onLongPress = { optionsBook = doc }
                                     )
@@ -1345,9 +1353,16 @@ fun LibraryScreen(
 
     // Long-press Floating Book Action Window
     optionsBook?.let { doc ->
+        val bookFavKey = remember(doc.title, doc.format) {
+            com.example.core.cloud.LumaSyncedBook.buildSyncKey(doc.title, doc.format)
+        }
         BookOptionsFloatingDialog(
             doc = doc,
+            isFavorite = bookFavKey in cloudUiState.favoriteBookKeys,
             loadSynopsis = viewModel::loadDocumentSynopsis,
+            onToggleFavorite = {
+                cloudAccountManager.toggleBookFavorite(doc.title, doc.format)
+            },
             onAddToPlaylist = {
                 optionsBook = null
                 bookForPlaylistModal = doc

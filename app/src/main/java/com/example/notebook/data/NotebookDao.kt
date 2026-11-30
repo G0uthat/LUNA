@@ -38,6 +38,9 @@ interface NotebookDao {
     @Query("SELECT * FROM notebooks WHERE id = :notebookId LIMIT 1")
     suspend fun getNotebook(notebookId: Long): NotebookEntity?
 
+    @Query("SELECT * FROM notebooks ORDER BY updatedAt DESC")
+    suspend fun getAllNotebooksOnce(): List<NotebookEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNotebook(notebook: NotebookEntity): Long
 

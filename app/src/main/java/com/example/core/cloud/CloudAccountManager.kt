@@ -9,18 +9,24 @@ import android.os.Build
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import com.example.drive.DriveApiException
 import com.example.drive.DriveRepository
 import com.example.drive.DriveSyncMode
 import com.example.drive.GoogleDriveAuthManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -28,6 +34,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Real-time visual & behavioral state of the global Sync button in Library, Reader, and Notebooks.
@@ -70,19 +77,22 @@ data class CloudAccountUiState(
     val connectedDevices: List<CloudDeviceInfo> = emptyList(),
     val isOnline: Boolean = true,
     val pendingQueueCount: Int = 0,
+    val lastSyncedAtMs: Long = 0L,
     val lastErrorMessage: String? = null,
     val tokenExpiredNeedsRelogin: Boolean = false,
     val syncButtonState: CloudSyncButtonState = CloudSyncButtonState.DISABLED_OFFLINE_ACCOUNT,
     val hasConfiguredClientId: Boolean = false,
     val isAuthClientReady: Boolean = false,
     val isLaunchingSignIn: Boolean = false,
-    val syncMode: DriveSyncMode = DriveSyncMode.MANUAL
+    val syncMode: DriveSyncMode = DriveSyncMode.MANUAL,
+    val favoriteBookKeys: Set<String> = emptySet()
 )
 
 /**
- * Single source of truth for Stage 1 (Welcome, Mi cuenta, Offline mode, Devices, Beta Entitlements,
- * and real-time Sync Button state) shared by Library, Reader, Notebook Studio, and Settings.
+ * Single source of truth for cloud auth, device registration (max 5), `luma-profile.json`
+ * cross-device synchronization, favorites, and real-time Sync UI state.
  */
+@OptIn(FlowPreview::class)
 class CloudAccountManager private constructor(
     private val appContext: Context,
     private val driveRepo: DriveRepository,
@@ -90,6 +100,7 @@ class CloudAccountManager private constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val profileSyncEngine = LumaProfileSyncEngine(appContext, driveRepo)
 
     val googleProvider: StorageProvider = GoogleDriveStorageProvider(driveRepo)
     val oneDriveProvider: StorageProvider = OneDriveStorageProvider()
@@ -109,25 +120,55 @@ class CloudAccountManager private constructor(
     private val _manualError = MutableStateFlow<String?>(null)
     private val _isAuthClientReady = MutableStateFlow(false)
     private val _isLaunchingSignIn = MutableStateFlow(false)
-    private val _awaitingOAuthCallback = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val _isProfileSyncing = MutableStateFlow(false)
+    private val _awaitingOAuthCallback = AtomicBoolean(false)
+    private val _isProcessingOAuthCallback = AtomicBoolean(false)
+
+    @Volatile
+    private var heartbeatJob: Job? = null
 
     val errorLogs: StateFlow<List<CloudErrorLogEntry>> = _errorLogs.asStateFlow()
     val workspaceState: StateFlow<com.example.drive.LumaDriveWorkspaceState> = driveRepo.workspaceState
 
+    private val localProfileSliceFlow = combine(
+        _hasCompletedWelcome,
+        _skippedOffline,
+        _customDisplayName,
+        _currentDeviceName,
+        _devices
+    ) { welcomeDone, skipped, customName, devName, devs ->
+        LocalProfileSlice(welcomeDone, skipped, customName, devName, devs)
+    }
+
+    private val authUiExtraSliceFlow = combine(
+        driveRepo.statusMessage,
+        _manualError,
+        _isAuthClientReady,
+        _isLaunchingSignIn,
+        _isProfileSyncing
+    ) { repoMsg, manualErr, authReady, launching, profileSyncing ->
+        AuthUiExtraSlice(repoMsg, manualErr, authReady, launching, profileSyncing)
+    }
+
+    private val vaultSyncSliceFlow = combine(
+        driveRepo.vault.lastProfileSyncedAtMs,
+        driveRepo.vault.favoriteBooksState
+    ) { lastSyncedMs, favMap ->
+        VaultSyncSlice(
+            lastSyncedAtMs = lastSyncedMs,
+            favoriteKeys = favMap.entries.filter { it.value.first }.map { it.key }.toSet()
+        )
+    }
+
     val uiState: StateFlow<CloudAccountUiState> = combine(
-        combine(_hasCompletedWelcome, _skippedOffline, _customDisplayName, _currentDeviceName, _devices) {
-                welcomeDone, skipped, customName, devName, devs ->
-            LocalProfileSlice(welcomeDone, skipped, customName, devName, devs)
-        },
+        localProfileSliceFlow,
         driveRepo.authSnapshot,
         driveRepo.isOnline,
         driveRepo.isSyncing,
         driveRepo.isRefreshing,
         driveRepo.syncQueue,
-        combine(driveRepo.statusMessage, _manualError, _isAuthClientReady, _isLaunchingSignIn) {
-                repoMsg, manualErr, authReady, launching ->
-            AuthUiExtraSlice(repoMsg, manualErr, authReady, launching)
-        }
+        authUiExtraSliceFlow,
+        vaultSyncSliceFlow
     ) { arr ->
         val local = arr[0] as LocalProfileSlice
         val auth = arr[1] as com.example.drive.DriveAuthSnapshot
@@ -137,6 +178,7 @@ class CloudAccountManager private constructor(
         @Suppress("UNCHECKED_CAST")
         val queue = arr[5] as List<com.example.drive.DriveSyncTaskEntity>
         val extra = arr[6] as AuthUiExtraSlice
+        val vaultSlice = arr[7] as VaultSyncSlice
 
         val isSignedIn = auth.isSignedIn
         val tokenExpired = isSignedIn &&
@@ -183,6 +225,7 @@ class CloudAccountManager private constructor(
         val combinedError = extra.manualError ?: extra.repoStatus?.takeIf {
             it.contains("error", ignoreCase = true) ||
                 it.contains("caduc", ignoreCase = true) ||
+                it.contains("expir", ignoreCase = true) ||
                 it.contains("tester", ignoreCase = true) ||
                 it.contains("permiso", ignoreCase = true) ||
                 it.contains("no está disponible", ignoreCase = true) ||
@@ -193,13 +236,17 @@ class CloudAccountManager private constructor(
         val buttonState = when {
             !isSignedIn -> CloudSyncButtonState.DISABLED_OFFLINE_ACCOUNT
             !isOnline -> CloudSyncButtonState.NO_INTERNET
-            isSyncing || isRefreshing -> CloudSyncButtonState.SYNCING
+            isSyncing || isRefreshing || extra.isProfileSyncing -> CloudSyncButtonState.SYNCING
             tokenExpired || !combinedError.isNullOrBlank() -> CloudSyncButtonState.ERROR
             queue.isNotEmpty() -> CloudSyncButtonState.PENDING
             else -> CloudSyncButtonState.SYNCED
         }
 
-        val devicesWithCurrent = ensureCurrentDevicePresent(local.devices, local.currentDeviceName)
+        val devicesWithCurrent = ensureCurrentDevicePresent(
+            existing = local.devices,
+            currentName = local.currentDeviceName,
+            touchTimestamp = false
+        )
         val envClientId = CloudPublicConfig.resolveGoogleClientId()
         val hasClientId = envClientId.isNotBlank() || auth.clientId.isNotBlank()
 
@@ -216,6 +263,7 @@ class CloudAccountManager private constructor(
             connectedDevices = devicesWithCurrent,
             isOnline = isOnline,
             pendingQueueCount = queue.size,
+            lastSyncedAtMs = vaultSlice.lastSyncedAtMs,
             lastErrorMessage = if (tokenExpired) {
                 "Tu sesión de prueba caducó (7 días). Inicia sesión de nuevo sin perder tus archivos locales."
             } else {
@@ -226,7 +274,8 @@ class CloudAccountManager private constructor(
             hasConfiguredClientId = hasClientId,
             isAuthClientReady = extra.isAuthClientReady,
             isLaunchingSignIn = extra.isLaunchingSignIn,
-            syncMode = auth.syncMode
+            syncMode = auth.syncMode,
+            favoriteBookKeys = vaultSlice.favoriteKeys
         )
     }.stateIn(
         scope = scope,
@@ -236,16 +285,30 @@ class CloudAccountManager private constructor(
             skippedWelcomeOffline = prefs.getBoolean(KEY_SKIPPED_OFFLINE, false),
             currentDeviceId = _currentDeviceId,
             currentDeviceName = _currentDeviceName.value,
-            connectedDevices = ensureCurrentDevicePresent(_devices.value, _currentDeviceName.value),
+            connectedDevices = ensureCurrentDevicePresent(_devices.value, _currentDeviceName.value, touchTimestamp = false),
+            lastSyncedAtMs = driveRepo.vault.getLastProfileSyncedAtMs(),
             hasConfiguredClientId = CloudPublicConfig.resolveGoogleClientId().isNotBlank() ||
                 driveRepo.vault.getClientId().isNotBlank(),
             isAuthClientReady = false,
-            isLaunchingSignIn = false
+            isLaunchingSignIn = false,
+            favoriteBookKeys = driveRepo.vault.getFavoriteBooksMap()
+                .entries.filter { it.value.first }.map { it.key }.toSet()
         )
     )
 
     init {
-        // Asynchronous readiness initialization: seeds Client ID from env BuildConfig (never user-entered)
+        // Attach cross-device profile sync hooks onto DriveRepository without circular initialization
+        driveRepo.onLocalBookImportedCallback = { docId ->
+            profileSyncEngine.applySyncedBookStateToLocal(docId)
+        }
+        driveRepo.profileSyncCoordinator = { reason ->
+            syncFullProfileInternal(
+                reason = reason,
+                uploadLargeFiles = (reason == "manual_sync" || reason == "oauth_login")
+            )
+        }
+
+        // Seed public Client ID from BuildConfig (.env / Secrets) and ensure full Drive scopes
         scope.launch {
             val (envClientId, source) = CloudPublicConfig.resolveGoogleClientIdWithSource()
             if (envClientId.isNotBlank()) {
@@ -263,25 +326,118 @@ class CloudAccountManager private constructor(
                     TAG,
                     "Neither ANDROID_GOOGLE_CLIENT_ID nor VITE_GOOGLE_CLIENT_ID is configured in .env / Secrets. Google Sign-In will report unavailable."
                 )
+            } else {
+                driveRepo.saveClientConfigurationQuietly(
+                    clientId = driveRepo.vault.getClientId(),
+                    apiKey = driveRepo.vault.getApiKey(),
+                    useMinimalScope = false
+                )
             }
             _isAuthClientReady.value = true
         }
-        // Automatically mark Welcome complete, clear launch spinner, and ensure LUMA/ workspace once OAuth finishes
+
+        // React to OAuth sign-in state changes cleanly
         scope.launch {
+            var wasSignedIn = driveRepo.authSnapshot.value.isSignedIn
             driveRepo.authSnapshot.collect { snap ->
                 if (snap.isSignedIn) {
                     _awaitingOAuthCallback.set(false)
+                    _isProcessingOAuthCallback.set(false)
                     _isLaunchingSignIn.value = false
                     _manualError.value = null
                     if (!_hasCompletedWelcome.value) {
                         markWelcomeCompleted(skippedOffline = false)
                     }
-                    if (!driveRepo.workspaceState.value.isProvisioned && driveRepo.isOnline.value) {
-                        driveRepo.ensureLumaWorkspaceProvisioned(forceRefresh = false)
+                    if (!wasSignedIn) {
+                        Log.i(TAG, "Auth state transitioned to signed-in (${snap.accountEmail}). Triggering initial pull-first profile sync.")
+                        if (!driveRepo.workspaceState.value.isProvisioned && driveRepo.isOnline.value) {
+                            driveRepo.ensureLumaWorkspaceProvisioned(forceRefresh = false)
+                        }
+                        if (driveRepo.isOnline.value) {
+                            syncFullProfileInternal(reason = "auth_connected", uploadLargeFiles = false)
+                        }
+                        startForegroundHeartbeat()
                     }
+                } else {
+                    stopForegroundHeartbeat()
+                }
+                wasSignedIn = snap.isSignedIn
+            }
+        }
+
+        // Debounced auto-save (~2.5s) on any local edit to progress, bookmarks, highlights, books, notebooks, favorites, or themes
+        scope.launch {
+            LumaCloudSyncBus.mutations
+                .debounce(2_500L)
+                .collect { lastArea ->
+                    if (driveRepo.authSnapshot.value.isSignedIn && driveRepo.isOnline.value) {
+                        Log.d(SYNC_TAG, "Executing debounced auto-sync after local mutation ($lastArea)")
+                        syncFullProfileInternal(
+                            reason = "auto_debounce_$lastArea",
+                            uploadLargeFiles = canAutoUploadLargeFiles()
+                        )
+                    }
+                }
+        }
+
+        // Automatic catch-up sync when connectivity comes back online
+        scope.launch {
+            var wasOnline = driveRepo.isOnline.value
+            driveRepo.isOnline
+                .collect { online ->
+                    if (!wasOnline && online && driveRepo.authSnapshot.value.isSignedIn) {
+                        Log.i(SYNC_TAG, "Internet connection recovered; flushing luma-profile.json sync.")
+                        syncFullProfileInternal(
+                            reason = "network_recovered",
+                            uploadLargeFiles = canAutoUploadLargeFiles()
+                        )
+                    }
+                    wasOnline = online
+                }
+        }
+    }
+
+    /**
+     * Called when app comes to foreground (`onResume`): refreshes `lastActive` and pulls remote
+     * edits made on other devices (e.g. PC Windows), plus maintains a 3-minute active heartbeat.
+     */
+    fun onAppForeground() {
+        if (!driveRepo.authSnapshot.value.isSignedIn) return
+        startForegroundHeartbeat()
+        if (driveRepo.isOnline.value) {
+            scope.launch {
+                syncFullProfileInternal(reason = "app_foreground", uploadLargeFiles = false)
+            }
+        }
+    }
+
+    /**
+     * Called when app moves to background (`onStop`): stops the heartbeat timer and immediately
+     * flushes any pending progress/note/theme changes to Drive while network is available.
+     */
+    fun onAppBackground() {
+        stopForegroundHeartbeat()
+        if (!driveRepo.authSnapshot.value.isSignedIn || !driveRepo.isOnline.value) return
+        scope.launch {
+            syncFullProfileInternal(reason = "app_background", uploadLargeFiles = false)
+        }
+    }
+
+    private fun startForegroundHeartbeat() {
+        if (heartbeatJob?.isActive == true) return
+        heartbeatJob = scope.launch {
+            while (isActive) {
+                delay(FOREGROUND_HEARTBEAT_INTERVAL_MS)
+                if (driveRepo.authSnapshot.value.isSignedIn && driveRepo.isOnline.value) {
+                    syncFullProfileInternal(reason = "heartbeat", uploadLargeFiles = false)
                 }
             }
         }
+    }
+
+    private fun stopForegroundHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
     }
 
     /**
@@ -304,28 +460,64 @@ class CloudAccountManager private constructor(
     fun updateProfileDisplayName(newName: String) {
         val clean = sanitizePlainText(newName, 60)
         if (clean.isBlank()) return
-        prefs.edit().putString(KEY_PROFILE_NAME, clean).apply()
+        prefs.edit()
+            .putString(KEY_PROFILE_NAME, clean)
+            .putLong(KEY_PROFILE_NAME_UPDATED_AT, System.currentTimeMillis())
+            .apply()
         _customDisplayName.value = clean
+        LumaCloudSyncBus.notifyLocalMutation("profile_name")
     }
 
     fun updateCurrentDeviceName(newName: String) {
         val clean = sanitizePlainText(newName, 50)
         if (clean.isBlank()) return
-        prefs.edit().putString(KEY_DEVICE_NAME, clean).apply()
+        prefs.edit()
+            .putString(KEY_DEVICE_NAME, clean)
+            .putBoolean(KEY_DEVICE_NAME_CUSTOMIZED, true)
+            .apply()
         _currentDeviceName.value = clean
-        val updated = ensureCurrentDevicePresent(_devices.value, clean)
+        val updated = ensureCurrentDevicePresent(_devices.value, clean, touchTimestamp = true)
         persistDevices(updated)
+        LumaCloudSyncBus.notifyLocalMutation("device_name")
     }
 
     fun removeDevice(deviceId: String) {
         if (deviceId == _currentDeviceId) return
+        Log.i(SYNC_TAG, "Removing device tombstone for deviceId=$deviceId")
+        driveRepo.vault.recordRemovedDevice(deviceId)
         val filtered = _devices.value.filterNot { it.deviceId == deviceId }
         persistDevices(filtered)
+        if (driveRepo.authSnapshot.value.isSignedIn && driveRepo.isOnline.value) {
+            scope.launch {
+                syncFullProfileInternal(reason = "remove_device", uploadLargeFiles = false)
+            }
+        }
+    }
+
+    fun toggleBookFavorite(title: String, format: String): Boolean {
+        val key = LumaSyncedBook.buildSyncKey(title, format)
+        val nextValue = !(driveRepo.vault.getFavoriteBooksMap()[key]?.first ?: false)
+        driveRepo.vault.setBookFavorite(key, nextValue, System.currentTimeMillis())
+        LumaCloudSyncBus.notifyLocalMutation("favorite_book")
+        return nextValue
+    }
+
+    fun isBookFavorite(title: String, format: String): Boolean {
+        val key = LumaSyncedBook.buildSyncKey(title, format)
+        return driveRepo.vault.getFavoriteBooksMap()[key]?.first ?: false
+    }
+
+    fun toggleNotebookFavorite(title: String): Boolean {
+        val key = "nb::${LumaSyncedNotebook.buildSyncKey(title)}"
+        val nextValue = !(driveRepo.vault.getFavoriteBooksMap()[key]?.first ?: false)
+        driveRepo.vault.setBookFavorite(key, nextValue, System.currentTimeMillis())
+        LumaCloudSyncBus.notifyLocalMutation("favorite_notebook")
+        return nextValue
     }
 
     /**
      * Direct Google Sign-In flow via Android Custom Tabs + PKCE (fallback to system browser ACTION_VIEW).
-     * Never prompts users to enter a Client ID and skips any intermediate consent screen.
+     * Always requests full Drive + appDataFolder scopes so `luma-profile.json` and `LUMA/` sync work seamlessly.
      */
     fun launchDirectGoogleSignIn(context: Context): Result<Unit> {
         if (!_isAuthClientReady.value) {
@@ -341,7 +533,15 @@ class CloudAccountManager private constructor(
             )
             envClientId
         } else {
-            driveRepo.vault.getClientId()
+            val cached = driveRepo.vault.getClientId()
+            if (cached.isNotBlank()) {
+                driveRepo.saveClientConfigurationQuietly(
+                    clientId = cached,
+                    apiKey = driveRepo.vault.getApiKey(),
+                    useMinimalScope = false
+                )
+            }
+            cached
         }
 
         if (effectiveClientId.isBlank()) {
@@ -364,6 +564,7 @@ class CloudAccountManager private constructor(
 
         _manualError.value = null
         _isLaunchingSignIn.value = true
+        _isProcessingOAuthCallback.set(false)
         val intentResult = googleProvider.buildSignInIntent()
         val authViewIntent = intentResult.getOrElse { err ->
             _isLaunchingSignIn.value = false
@@ -423,29 +624,49 @@ class CloudAccountManager private constructor(
                 _awaitingOAuthCallback.set(false)
                 Log.w(
                     TAG,
-                    "Custom Tabs launch failed for pkg=$customTabsPackage; falling back to ACTION_VIEW browser intent.",
+                    "Custom Tabs launch failed for pkg=$customTabsPackage; falling back to ACTION_VIEW.",
                     customTabsResult.exceptionOrNull()
                 )
             }
         }
 
-        // 2. Fallback to standard ACTION_VIEW browser intent (let Android resolve even if PackageManager query filtered)
-        return runCatching {
-            val browserIntent = Intent(Intent.ACTION_VIEW, authUri).apply {
-                addCategory(Intent.CATEGORY_BROWSABLE)
-                if (visibleBrowsers.isNotEmpty()) {
+        // 2. Targeted ACTION_VIEW browser intent (when PackageManager exposed a browser package)
+        if (visibleBrowsers.isNotEmpty()) {
+            val targetedResult = runCatching {
+                val browserIntent = Intent(Intent.ACTION_VIEW, authUri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
                     setPackage(visibleBrowsers.first())
+                    if (!isActivityContext) {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
                 }
+                _awaitingOAuthCallback.set(true)
+                context.startActivity(browserIntent)
+            }
+            if (targetedResult.isSuccess) {
+                Log.i(TAG, "Targeted ACTION_VIEW launched via pkg=${visibleBrowsers.first()}")
+                return Result.success(Unit)
+            } else {
+                _awaitingOAuthCallback.set(false)
+                Log.w(
+                    TAG,
+                    "Targeted ACTION_VIEW failed for pkg=${visibleBrowsers.first()}; trying untargeted ACTION_VIEW.",
+                    targetedResult.exceptionOrNull()
+                )
+            }
+        }
+
+        // 3. Untargeted ACTION_VIEW fallback (lets Android system resolver pick browser even on restricted visibility)
+        return runCatching {
+            val genericBrowserIntent = Intent(Intent.ACTION_VIEW, authUri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 if (!isActivityContext) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
             _awaitingOAuthCallback.set(true)
-            context.startActivity(browserIntent)
-            Log.i(
-                TAG,
-                "Fallback ACTION_VIEW launched: pkg=${browserIntent.`package`}, flags=0x${Integer.toHexString(browserIntent.flags)}"
-            )
+            context.startActivity(genericBrowserIntent)
+            Log.i(TAG, "Untargeted ACTION_VIEW fallback launched successfully.")
             Unit
         }.onFailure { err ->
             _awaitingOAuthCallback.set(false)
@@ -465,13 +686,25 @@ class CloudAccountManager private constructor(
     }
 
     /**
+     * Marks synchronously (before IO token exchange starts) that MainActivity received an OAuth
+     * callback URI so [onHostActivityResumed] never aborts slow mobile token exchanges as cancelled.
+     */
+    fun onOAuthRedirectStarted() {
+        Log.d(TAG, "OAuth redirect received; pausing cancel-detection while exchanging code for tokens.")
+        _isProcessingOAuthCallback.set(true)
+        _awaitingOAuthCallback.set(false)
+        _isLaunchingSignIn.value = true
+    }
+
+    /**
      * Called when host Activity resumes so closing the Google OAuth window without completing login
      * resets the loading state and surfaces a clear message.
      */
     fun onHostActivityResumed() {
-        if (!_awaitingOAuthCallback.get()) return
+        if (!_awaitingOAuthCallback.get() || _isProcessingOAuthCallback.get()) return
         scope.launch {
-            kotlinx.coroutines.delay(900)
+            delay(1_100L)
+            if (_isProcessingOAuthCallback.get()) return@launch
             if (_awaitingOAuthCallback.compareAndSet(true, false) && !driveRepo.authSnapshot.value.isSignedIn) {
                 _isLaunchingSignIn.value = false
                 if (_manualError.value.isNullOrBlank()) {
@@ -482,6 +715,7 @@ class CloudAccountManager private constructor(
     }
 
     fun onOAuthCallbackHandled() {
+        _isProcessingOAuthCallback.set(false)
         _awaitingOAuthCallback.set(false)
         _isLaunchingSignIn.value = false
     }
@@ -491,6 +725,9 @@ class CloudAccountManager private constructor(
         result.onSuccess {
             _manualError.value = null
             markWelcomeCompleted(skippedOffline = false)
+            if (driveRepo.isOnline.value) {
+                syncFullProfileInternal(reason = "manual_oauth_login", uploadLargeFiles = false)
+            }
         }.onFailure { err ->
             val friendly = mapFriendlyCloudError(err.message)
             _manualError.value = friendly
@@ -503,6 +740,7 @@ class CloudAccountManager private constructor(
      * Signs out cleanly and returns the app to 100% offline mode WITHOUT deleting local books/notebooks.
      */
     suspend fun signOutKeepLocalFiles() {
+        stopForegroundHeartbeat()
         driveRepo.signOut()
         _manualError.value = null
         prefs.edit().putBoolean(KEY_SKIPPED_OFFLINE, true).apply()
@@ -513,17 +751,19 @@ class CloudAccountManager private constructor(
      * Revokes access, signs out, and removes local cloud profile/device cache metadata (keeps user's own Drive files).
      */
     suspend fun disconnectAndClearLocalCloudData() {
+        stopForegroundHeartbeat()
         driveRepo.signOut()
         driveRepo.clearLocalWorkspaceStateKeepFiles()
         _manualError.value = null
         _customDisplayName.value = ""
         prefs.edit()
             .remove(KEY_PROFILE_NAME)
+            .remove(KEY_PROFILE_NAME_UPDATED_AT)
             .remove(KEY_DEVICES_JSON)
             .putBoolean(KEY_SKIPPED_OFFLINE, true)
             .apply()
         _skippedOffline.value = true
-        _devices.value = ensureCurrentDevicePresent(emptyList(), _currentDeviceName.value)
+        _devices.value = ensureCurrentDevicePresent(emptyList(), _currentDeviceName.value, touchTimestamp = true)
         driveRepo.clearStatusMessage()
     }
 
@@ -531,6 +771,90 @@ class CloudAccountManager private constructor(
         if (!uiState.value.isSignedIn) return
         _manualError.value = null
         driveRepo.syncAllNow()
+    }
+
+    private suspend fun syncFullProfileInternal(
+        reason: String,
+        uploadLargeFiles: Boolean
+    ) {
+        if (!driveRepo.authSnapshot.value.isSignedIn) return
+        if (!driveRepo.isOnline.value) {
+            Log.d(SYNC_TAG, "[$reason] Skipping sync while offline.")
+            return
+        }
+        _isProfileSyncing.value = true
+        try {
+            val snap = driveRepo.authSnapshot.value
+            val currentName = _currentDeviceName.value
+            val (_, detectedPlatform) = detectDeviceNameAndPlatform()
+            val currentDev = CloudDeviceInfo(
+                deviceId = _currentDeviceId,
+                deviceName = currentName,
+                platform = detectedPlatform,
+                lastActiveAtMs = System.currentTimeMillis(),
+                isCurrentDevice = true,
+                appVersion = CloudPublicConfig.APP_BETA_VERSION
+            )
+            val cachedDevs = ensureCurrentDevicePresent(_devices.value, currentName, touchTimestamp = true)
+            val email = snap.accountEmail
+            val fallbackName = email.substringBefore('@')
+                .replace('.', ' ')
+                .replaceFirstChar { it.uppercase() }
+                .ifBlank { "Usuario Luma" }
+            val effectiveDisplayName = _customDisplayName.value.ifBlank { fallbackName }
+            val displayNameTs = prefs.getLong(KEY_PROFILE_NAME_UPDATED_AT, 0L)
+
+            val result = profileSyncEngine.pullFirstThenMergeAndPush(
+                userId = "google:${email.lowercase().ifBlank { _currentDeviceId }}",
+                displayName = effectiveDisplayName,
+                displayNameUpdatedAtMs = displayNameTs,
+                defaultProvider = CloudProviderId.GOOGLE_DRIVE.name,
+                defaultProviderUpdatedAtMs = 0L,
+                autoSaveEnabled = snap.syncMode != DriveSyncMode.MANUAL,
+                autoSaveUpdatedAtMs = 0L,
+                currentDevice = currentDev,
+                cachedDevices = cachedDevs,
+                reason = reason,
+                uploadLargeFiles = uploadLargeFiles,
+                touchLastActive = true
+            )
+
+            result.onSuccess { outcome ->
+                persistDevices(outcome.mergedProfile.devices)
+                if (outcome.mergedProfile.displayName.isNotBlank() &&
+                    outcome.mergedProfile.displayNameUpdatedAtMs > displayNameTs
+                ) {
+                    prefs.edit()
+                        .putString(KEY_PROFILE_NAME, outcome.mergedProfile.displayName)
+                        .putLong(KEY_PROFILE_NAME_UPDATED_AT, outcome.mergedProfile.displayNameUpdatedAtMs)
+                        .apply()
+                    _customDisplayName.value = outcome.mergedProfile.displayName
+                }
+                if (reason == "manual_sync") {
+                    _manualError.value = null
+                }
+                Log.i(
+                    SYNC_TAG,
+                    "[$reason] Profile sync OK: devices=${outcome.mergedProfile.devices.size}/${CloudPublicConfig.MAX_SYNC_DEVICES}, uploadedFiles=${outcome.uploadedFilesCount}"
+                )
+            }.onFailure { err ->
+                val raw = (err as? DriveApiException)?.userMessage ?: err.message
+                val friendly = mapFriendlyCloudError(raw)
+                Log.e(SYNC_TAG, "[$reason] Profile sync failed: $friendly", err)
+                recordError("ProfileSync:$reason", friendly)
+                if (reason == "manual_sync" || (err as? DriveApiException)?.isAuthError == true) {
+                    _manualError.value = friendly
+                }
+            }
+        } finally {
+            _isProfileSyncing.value = false
+        }
+    }
+
+    private fun canAutoUploadLargeFiles(): Boolean = when (driveRepo.vault.getSyncMode()) {
+        DriveSyncMode.MANUAL -> false
+        DriveSyncMode.WIFI_ONLY -> driveRepo.isOnWifi.value
+        DriveSyncMode.ALWAYS -> true
     }
 
     fun clearManualError() {
@@ -601,15 +925,18 @@ class CloudAccountManager private constructor(
 
     private fun getOrCreateDeviceName(): String {
         val existing = prefs.getString(KEY_DEVICE_NAME, null)
-        if (!existing.isNullOrBlank()) return existing
-        val model = listOf(Build.MANUFACTURER, Build.MODEL)
-            .filter { !it.isNullOrBlank() }
-            .joinToString(" ")
-            .trim()
-            .ifBlank { "Dispositivo Android" }
-        val clean = sanitizePlainText(model, 50)
-        prefs.edit().putString(KEY_DEVICE_NAME, clean).apply()
-        return clean
+        val customized = prefs.getBoolean(KEY_DEVICE_NAME_CUSTOMIZED, false)
+        if (!existing.isNullOrBlank() && customized) {
+            return existing
+        }
+        val (detected, _) = detectDeviceNameAndPlatform(
+            model = Build.MODEL.orEmpty(),
+            manufacturer = Build.MANUFACTURER.orEmpty()
+        )
+        if (existing.isNullOrBlank() || existing != detected) {
+            prefs.edit().putString(KEY_DEVICE_NAME, detected).apply()
+        }
+        return detected
     }
 
     private fun loadStoredDevices(): List<CloudDeviceInfo> {
@@ -619,15 +946,25 @@ class CloudAccountManager private constructor(
             buildList {
                 for (i in 0 until arr.length().coerceAtMost(CloudPublicConfig.MAX_SYNC_DEVICES)) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val id = sanitizePlainText(o.optString("deviceId"), 80)
+                    val id = sanitizePlainText(o.optString("id").ifBlank { o.optString("deviceId") }, 80)
                     if (id.isNotBlank()) {
+                        val name = sanitizePlainText(o.optString("name").ifBlank { o.optString("deviceName", "Dispositivo") }, 60)
+                        val activeMs = parseIsoOrEpochTimestamp(o.opt("lastActiveAtMs"))
+                            .takeIf { it > 0L }
+                            ?: parseIsoOrEpochTimestamp(o.opt("lastActive"))
+                            .takeIf { it > 0L }
+                            ?: System.currentTimeMillis()
                         add(
                             CloudDeviceInfo(
                                 deviceId = id,
-                                deviceName = sanitizePlainText(o.optString("deviceName", "Dispositivo"), 50),
+                                deviceName = name,
                                 platform = sanitizePlainText(o.optString("platform", "Android"), 24),
-                                lastActiveAtMs = o.optLong("lastActiveAtMs", System.currentTimeMillis()),
-                                isCurrentDevice = id == _currentDeviceId
+                                lastActiveAtMs = activeMs,
+                                isCurrentDevice = id == _currentDeviceId,
+                                appVersion = sanitizePlainText(
+                                    o.optString("appVersion", CloudPublicConfig.APP_BETA_VERSION),
+                                    32
+                                )
                             )
                         )
                     }
@@ -638,23 +975,41 @@ class CloudAccountManager private constructor(
 
     private fun ensureCurrentDevicePresent(
         existing: List<CloudDeviceInfo>,
-        currentName: String
+        currentName: String,
+        touchTimestamp: Boolean
     ): List<CloudDeviceInfo> {
-        val others = existing.filterNot { it.deviceId == _currentDeviceId }
+        val removed = driveRepo.vault.getRemovedDevices()
+        val prevCurrent = existing.firstOrNull { it.deviceId == _currentDeviceId }
+        val others = existing.filter { dev ->
+            if (dev.deviceId == _currentDeviceId) return@filter false
+            val removedAt = removed[dev.deviceId] ?: 0L
+            removedAt == 0L || dev.lastActiveAtMs > removedAt
+        }.map { it.copy(isCurrentDevice = false) }
+        val (_, platform) = detectDeviceNameAndPlatform()
         val current = CloudDeviceInfo(
             deviceId = _currentDeviceId,
             deviceName = currentName,
-            platform = "Android",
-            lastActiveAtMs = System.currentTimeMillis(),
-            isCurrentDevice = true
+            platform = platform,
+            lastActiveAtMs = if (touchTimestamp || prevCurrent == null) System.currentTimeMillis() else prevCurrent.lastActiveAtMs,
+            isCurrentDevice = true,
+            appVersion = CloudPublicConfig.APP_BETA_VERSION
         )
-        return (listOf(current) + others).take(CloudPublicConfig.MAX_SYNC_DEVICES)
+        return (listOf(current) + others)
+            .sortedByDescending { it.lastActiveAtMs }
+            .take(CloudPublicConfig.MAX_SYNC_DEVICES)
     }
 
     private fun persistDevices(list: List<CloudDeviceInfo>) {
+        val normalized = list
+            .map { dev -> dev.copy(isCurrentDevice = dev.deviceId == _currentDeviceId) }
+            .take(CloudPublicConfig.MAX_SYNC_DEVICES)
         val arr = JSONArray()
-        list.take(CloudPublicConfig.MAX_SYNC_DEVICES).forEach { d ->
+        normalized.forEach { d ->
             arr.put(JSONObject().apply {
+                put("id", d.deviceId)
+                put("name", d.deviceName)
+                put("appVersion", d.appVersion)
+                put("lastActive", formatIsoTimestamp(d.lastActiveAtMs))
                 put("deviceId", d.deviceId)
                 put("deviceName", d.deviceName)
                 put("platform", d.platform)
@@ -662,7 +1017,7 @@ class CloudAccountManager private constructor(
             })
         }
         prefs.edit().putString(KEY_DEVICES_JSON, arr.toString()).apply()
-        _devices.value = list
+        _devices.value = normalized
     }
 
     private data class LocalProfileSlice(
@@ -677,17 +1032,27 @@ class CloudAccountManager private constructor(
         val repoStatus: String?,
         val manualError: String?,
         val isAuthClientReady: Boolean,
-        val isLaunchingSignIn: Boolean
+        val isLaunchingSignIn: Boolean,
+        val isProfileSyncing: Boolean
+    )
+
+    private data class VaultSyncSlice(
+        val lastSyncedAtMs: Long,
+        val favoriteKeys: Set<String>
     )
 
     companion object {
         private const val TAG = "LumaCloudAuth"
+        private const val SYNC_TAG = "LumaCloudSync"
+        private const val FOREGROUND_HEARTBEAT_INTERVAL_MS = 180_000L
         private const val PREFS_NAME = "luma_cloud_account_v1"
         private const val KEY_WELCOME_DONE = "welcome_completed"
         private const val KEY_SKIPPED_OFFLINE = "welcome_skipped_offline"
         private const val KEY_PROFILE_NAME = "cloud_profile_display_name"
+        private const val KEY_PROFILE_NAME_UPDATED_AT = "cloud_profile_name_updated_at"
         private const val KEY_DEVICE_ID = "cloud_device_id"
         private const val KEY_DEVICE_NAME = "cloud_device_name"
+        private const val KEY_DEVICE_NAME_CUSTOMIZED = "cloud_device_name_customized"
         private const val KEY_DEVICES_JSON = "cloud_devices_json"
 
         @Volatile

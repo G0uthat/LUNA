@@ -142,7 +142,10 @@ class MainActivity : ComponentActivity() {
     // Lazy singletons — zero synchronous Room/SQLite/DataStore disk blocking in onCreate
     private val preferencesRepository by lazy { PreferencesRepository.getInstance(applicationContext) }
     private val folioRepository by lazy {
-        FolioRepository(FolioDatabase.getInstance(applicationContext).folioDao())
+        FolioRepository(
+            dao = FolioDatabase.getInstance(applicationContext).folioDao(),
+            vault = DriveRepository.getInstance(applicationContext).vault
+        )
     }
     // Strictly lazy Study Notebook repository: NEVER instantiated at app launch until user opens Cuadernos!
     private val notebookRepository by lazy {
@@ -225,6 +228,7 @@ class MainActivity : ComponentActivity() {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
         setIntent(consumed)
+        cloudAccountManager.onOAuthRedirectStarted()
         lifecycleScope.launch(Dispatchers.IO) {
             val result = DriveRepository.getInstance(applicationContext).handleAuthRedirect(uri)
             result.onSuccess { email ->
@@ -821,6 +825,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         cloudAccountManager.onHostActivityResumed()
+        cloudAccountManager.onAppForeground()
         if (lastAppliedTargetFps != currentTargetFps) {
             lastAppliedTargetFps = currentTargetFps
             val applied = DisplayRefreshRateController.applyRefreshRate(this, currentTargetFps)
@@ -844,6 +849,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        cloudAccountManager.onAppBackground()
         DynamicIslandEventManager.onAppBackground()
         if (deferredServicesStarted) {
             SocialRepository.getInstance(applicationContext).setAppForeground(false)

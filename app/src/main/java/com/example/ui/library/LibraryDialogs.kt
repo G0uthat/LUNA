@@ -27,6 +27,8 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -76,7 +78,9 @@ internal val PlaylistSwatches = listOf(
 @Composable
 internal fun BookOptionsFloatingDialog(
     doc: LibraryDocumentItem,
+    isFavorite: Boolean = false,
     loadSynopsis: suspend (Long) -> String,
+    onToggleFavorite: (() -> Unit)? = null,
     onAddToPlaylist: () -> Unit,
     onChangeCoverPhoto: () -> Unit,
     onRegenerateCover: () -> Unit,
@@ -194,6 +198,16 @@ internal fun BookOptionsFloatingDialog(
                 color = palette.border.copy(alpha = 0.6f)
             )
 
+            if (onToggleFavorite != null) {
+                LumaCapsuleOptionRow(
+                    icon = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                    title = if (isFavorite) "QUITAR DE FAVORITOS" else "MARCAR COMO FAVORITO",
+                    subtitle = if (isFavorite) "Sincronizado en tus dispositivos" else "Destacar y sincronizar en tus dispositivos",
+                    iconOnRight = true,
+                    onClick = onToggleFavorite,
+                    testTag = "book_option_favorite"
+                )
+            }
             LumaCapsuleOptionRow(
                 icon = Icons.Rounded.QueueMusic,
                 title = "PONER EN SERIE",

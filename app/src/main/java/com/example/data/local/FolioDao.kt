@@ -37,6 +37,13 @@ interface FolioDao {
     )
     suspend fun getDocumentById(id: Long): DocumentEntity?
 
+    @Query(
+        "SELECT id, title, author, format, filePath, coverImagePath, totalUnits, currentUnit, " +
+            "progressPercent, totalWords, coverColorHex, badgeTag, genre, publisherYear, " +
+            "synopsis, lastOpenedAt, addedAt FROM documents ORDER BY lastOpenedAt DESC"
+    )
+    suspend fun getAllDocumentsOnce(): List<DocumentEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertDocument(document: DocumentEntity): Long
 
@@ -67,8 +74,17 @@ interface FolioDao {
     @Query("SELECT id, name, description, accentColorHex, createdAt FROM playlists ORDER BY createdAt DESC")
     fun observeAllPlaylists(): Flow<List<PlaylistEntity>>
 
+    @Query("SELECT id, name, description, accentColorHex, createdAt FROM playlists ORDER BY createdAt DESC")
+    suspend fun getAllPlaylistsOnce(): List<PlaylistEntity>
+
     @Query("SELECT playlistId, documentId, addedAt FROM playlist_documents")
     fun observeAllPlaylistRefs(): Flow<List<PlaylistDocumentCrossRef>>
+
+    @Query("SELECT playlistId, documentId, addedAt FROM playlist_documents")
+    suspend fun getAllPlaylistRefsOnce(): List<PlaylistDocumentCrossRef>
+
+    @Query("SELECT id, name, description, accentColorHex, createdAt FROM playlists WHERE id = :playlistId LIMIT 1")
+    suspend fun getPlaylistById(playlistId: Long): PlaylistEntity?
 
     @Query("SELECT COUNT(*) FROM playlists")
     suspend fun getPlaylistCount(): Int
@@ -100,6 +116,18 @@ interface FolioDao {
     )
     suspend fun getHighlightsOnce(documentId: Long): List<HighlightNoteEntity>
 
+    @Query(
+        "SELECT id, documentId, locationKey, chapterIndex, blockIndex, startChar, endChar, " +
+            "quotedText, colorArgb, noteText, createdAt FROM highlights_notes"
+    )
+    suspend fun getAllHighlightsOnce(): List<HighlightNoteEntity>
+
+    @Query(
+        "SELECT id, documentId, locationKey, chapterIndex, blockIndex, startChar, endChar, " +
+            "quotedText, colorArgb, noteText, createdAt FROM highlights_notes WHERE id = :id LIMIT 1"
+    )
+    suspend fun getHighlightById(id: Long): HighlightNoteEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHighlight(highlight: HighlightNoteEntity): Long
 
@@ -115,6 +143,12 @@ interface FolioDao {
             "WHERE documentId = :documentId ORDER BY unitIndex ASC, createdAt DESC"
     )
     fun observeBookmarks(documentId: Long): Flow<List<BookmarkEntity>>
+
+    @Query("SELECT id, documentId, locationKey, unitIndex, label, createdAt FROM bookmarks")
+    suspend fun getAllBookmarksOnce(): List<BookmarkEntity>
+
+    @Query("SELECT id, documentId, locationKey, unitIndex, label, createdAt FROM bookmarks WHERE id = :id LIMIT 1")
+    suspend fun getBookmarkById(id: Long): BookmarkEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBookmark(bookmark: BookmarkEntity): Long

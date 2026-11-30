@@ -7,6 +7,7 @@ import android.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -27,6 +28,12 @@ class DriveSecureVault(context: Context) {
 
     private val _workspaceSnapshot = MutableStateFlow(readWorkspaceSnapshot())
     val workspaceSnapshot: StateFlow<LumaDriveWorkspaceState> = _workspaceSnapshot.asStateFlow()
+
+    private val _lastProfileSyncedAtMs = MutableStateFlow(prefs.getLong(KEY_PROFILE_LAST_SYNCED_AT, 0L))
+    val lastProfileSyncedAtMs: StateFlow<Long> = _lastProfileSyncedAtMs.asStateFlow()
+
+    private val _favoriteBooksState = MutableStateFlow(readFavoriteBooksMap())
+    val favoriteBooksState: StateFlow<Map<String, Pair<Boolean, Long>>> = _favoriteBooksState.asStateFlow()
 
     fun getClientId(): String = readDecrypted(KEY_CLIENT_ID)
     fun getApiKey(): String = readDecrypted(KEY_API_KEY)
@@ -135,6 +142,189 @@ class DriveSecureVault(context: Context) {
         prefs.edit().putString(KEY_CONFIG_LAST_HASH, hash).apply()
     }
 
+    fun getLastProfileSyncedAtMs(): Long = _lastProfileSyncedAtMs.value
+
+    fun setLastProfileSyncedAtMs(ts: Long) {
+        prefs.edit().putLong(KEY_PROFILE_LAST_SYNCED_AT, ts).apply()
+        _lastProfileSyncedAtMs.value = ts
+    }
+
+    fun getAppDataProfileFileId(): String = prefs.getString(KEY_PROFILE_APPDATA_FILE_ID, "").orEmpty()
+    fun setAppDataProfileFileId(fileId: String) {
+        prefs.edit().putString(KEY_PROFILE_APPDATA_FILE_ID, fileId.trim()).apply()
+    }
+
+    fun getWorkspaceProfileFileId(): String = prefs.getString(KEY_PROFILE_WS_FILE_ID, "").orEmpty()
+    fun setWorkspaceProfileFileId(fileId: String) {
+        prefs.edit().putString(KEY_PROFILE_WS_FILE_ID, fileId.trim()).apply()
+    }
+
+    fun getFavoriteFontIdsUpdatedAtMs(): Long = prefs.getLong(KEY_FAVORITE_FONTS_UPDATED_AT, 0L)
+    fun setFavoriteFontIdsUpdatedAtMs(ts: Long) {
+        prefs.edit().putLong(KEY_FAVORITE_FONTS_UPDATED_AT, ts).apply()
+    }
+
+    fun getRemovedDevices(): Map<String, Long> = readLongMap(KEY_REMOVED_DEVICES_JSON)
+
+    fun recordRemovedDevice(deviceId: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (deviceId.isBlank()) return
+        val next = readLongMap(KEY_REMOVED_DEVICES_JSON).toMutableMap()
+        next[deviceId] = timestampMs
+        val trimmed = next.entries.sortedByDescending { it.value }.take(40).associate { it.key to it.value }
+        writeLongMap(KEY_REMOVED_DEVICES_JSON, trimmed)
+    }
+
+    fun replaceRemovedDevices(map: Map<String, Long>) {
+        val trimmed = map.entries.sortedByDescending { it.value }.take(40).associate { it.key to it.value }
+        writeLongMap(KEY_REMOVED_DEVICES_JSON, trimmed)
+    }
+
+    fun getBookUpdatedAtMap(): Map<String, Long> = readLongMap(KEY_BOOK_UPDATED_AT_JSON)
+    fun touchBookUpdatedAt(syncKey: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (syncKey.isBlank()) return
+        val next = readLongMap(KEY_BOOK_UPDATED_AT_JSON).toMutableMap()
+        next[syncKey] = maxOf(next[syncKey] ?: 0L, timestampMs)
+        writeLongMap(KEY_BOOK_UPDATED_AT_JSON, next)
+    }
+
+    fun replaceBookUpdatedAtMap(map: Map<String, Long>) {
+        writeLongMap(KEY_BOOK_UPDATED_AT_JSON, map)
+    }
+
+    fun getDeletedBooks(): Map<String, Long> = readLongMap(KEY_DELETED_BOOKS_JSON)
+    fun recordDeletedBook(syncKey: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (syncKey.isBlank()) return
+        val next = readLongMap(KEY_DELETED_BOOKS_JSON).toMutableMap()
+        next[syncKey] = timestampMs
+        writeLongMap(KEY_DELETED_BOOKS_JSON, next)
+    }
+    fun replaceDeletedBooks(map: Map<String, Long>) {
+        writeLongMap(KEY_DELETED_BOOKS_JSON, map)
+    }
+
+    fun getDeletedBookmarks(): Map<String, Long> = readLongMap(KEY_DELETED_BOOKMARKS_JSON)
+    fun recordDeletedBookmark(key: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (key.isBlank()) return
+        val next = readLongMap(KEY_DELETED_BOOKMARKS_JSON).toMutableMap()
+        next[key] = timestampMs
+        writeLongMap(KEY_DELETED_BOOKMARKS_JSON, next)
+    }
+    fun replaceDeletedBookmarks(map: Map<String, Long>) {
+        writeLongMap(KEY_DELETED_BOOKMARKS_JSON, map)
+    }
+
+    fun getHighlightUpdatedAtMap(): Map<String, Long> = readLongMap(KEY_HIGHLIGHT_UPDATED_AT_JSON)
+    fun touchHighlightUpdatedAt(key: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (key.isBlank()) return
+        val next = readLongMap(KEY_HIGHLIGHT_UPDATED_AT_JSON).toMutableMap()
+        next[key] = maxOf(next[key] ?: 0L, timestampMs)
+        writeLongMap(KEY_HIGHLIGHT_UPDATED_AT_JSON, next)
+    }
+    fun replaceHighlightUpdatedAtMap(map: Map<String, Long>) {
+        writeLongMap(KEY_HIGHLIGHT_UPDATED_AT_JSON, map)
+    }
+
+    fun getDeletedHighlights(): Map<String, Long> = readLongMap(KEY_DELETED_HIGHLIGHTS_JSON)
+    fun recordDeletedHighlight(key: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (key.isBlank()) return
+        val next = readLongMap(KEY_DELETED_HIGHLIGHTS_JSON).toMutableMap()
+        next[key] = timestampMs
+        writeLongMap(KEY_DELETED_HIGHLIGHTS_JSON, next)
+    }
+    fun replaceDeletedHighlights(map: Map<String, Long>) {
+        writeLongMap(KEY_DELETED_HIGHLIGHTS_JSON, map)
+    }
+
+    fun getPlaylistUpdatedAtMap(): Map<String, Long> = readLongMap(KEY_PLAYLIST_UPDATED_AT_JSON)
+    fun touchPlaylistUpdatedAt(key: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (key.isBlank()) return
+        val next = readLongMap(KEY_PLAYLIST_UPDATED_AT_JSON).toMutableMap()
+        next[key] = maxOf(next[key] ?: 0L, timestampMs)
+        writeLongMap(KEY_PLAYLIST_UPDATED_AT_JSON, next)
+    }
+    fun replacePlaylistUpdatedAtMap(map: Map<String, Long>) {
+        writeLongMap(KEY_PLAYLIST_UPDATED_AT_JSON, map)
+    }
+
+    fun getDeletedPlaylists(): Map<String, Long> = readLongMap(KEY_DELETED_PLAYLISTS_JSON)
+    fun recordDeletedPlaylist(key: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (key.isBlank()) return
+        val next = readLongMap(KEY_DELETED_PLAYLISTS_JSON).toMutableMap()
+        next[key] = timestampMs
+        writeLongMap(KEY_DELETED_PLAYLISTS_JSON, next)
+    }
+    fun replaceDeletedPlaylists(map: Map<String, Long>) {
+        writeLongMap(KEY_DELETED_PLAYLISTS_JSON, map)
+    }
+
+    fun getDeletedNotebooks(): Map<String, Long> = readLongMap(KEY_DELETED_NOTEBOOKS_JSON)
+    fun recordDeletedNotebook(syncKey: String, timestampMs: Long = System.currentTimeMillis()) {
+        if (syncKey.isBlank()) return
+        val next = readLongMap(KEY_DELETED_NOTEBOOKS_JSON).toMutableMap()
+        next[syncKey] = timestampMs
+        writeLongMap(KEY_DELETED_NOTEBOOKS_JSON, next)
+    }
+    fun replaceDeletedNotebooks(map: Map<String, Long>) {
+        writeLongMap(KEY_DELETED_NOTEBOOKS_JSON, map)
+    }
+
+    fun getFavoriteBooksMap(): Map<String, Pair<Boolean, Long>> = _favoriteBooksState.value
+
+    fun setBookFavorite(syncKey: String, isFavorite: Boolean, updatedAtMs: Long = System.currentTimeMillis()) {
+        if (syncKey.isBlank()) return
+        val next = readFavoriteBooksMap().toMutableMap()
+        next[syncKey] = isFavorite to updatedAtMs
+        writeFavoriteBooksMap(next)
+    }
+
+    fun replaceFavoriteBooksMap(map: Map<String, Pair<Boolean, Long>>) {
+        writeFavoriteBooksMap(map)
+    }
+
+    private fun readLongMap(prefKey: String): Map<String, Long> {
+        val raw = prefs.getString(prefKey, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, obj.optLong(k, 0L))
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun writeLongMap(prefKey: String, map: Map<String, Long>) {
+        val obj = JSONObject()
+        map.entries.take(500).forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString(prefKey, obj.toString()).apply()
+    }
+
+    private fun readFavoriteBooksMap(): Map<String, Pair<Boolean, Long>> {
+        val raw = prefs.getString(KEY_FAVORITE_BOOKS_JSON, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val entry = obj.optJSONObject(k) ?: continue
+                    put(k, entry.optBoolean("f", false) to entry.optLong("t", 0L))
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun writeFavoriteBooksMap(map: Map<String, Pair<Boolean, Long>>) {
+        val obj = JSONObject()
+        map.forEach { (k, pair) ->
+            obj.put(k, JSONObject().put("f", pair.first).put("t", pair.second))
+        }
+        prefs.edit().putString(KEY_FAVORITE_BOOKS_JSON, obj.toString()).apply()
+        _favoriteBooksState.value = map
+    }
+
     fun clearAuthTokens() {
         prefs.edit()
             .remove(KEY_ACCESS_TOKEN)
@@ -158,7 +348,13 @@ class DriveSecureVault(context: Context) {
             .remove(KEY_WS_PROVISIONED_AT)
             .remove(KEY_CONFIG_UPDATED_AT)
             .remove(KEY_CONFIG_LAST_HASH)
+            .remove(KEY_PROFILE_LAST_SYNCED_AT)
+            .remove(KEY_PROFILE_APPDATA_FILE_ID)
+            .remove(KEY_PROFILE_WS_FILE_ID)
+            .remove(KEY_FAVORITE_FONTS_UPDATED_AT)
+            .remove(KEY_REMOVED_DEVICES_JSON)
             .apply()
+        _lastProfileSyncedAtMs.value = 0L
         _workspaceSnapshot.value = readWorkspaceSnapshot()
     }
 
@@ -296,5 +492,19 @@ class DriveSecureVault(context: Context) {
         private const val KEY_READONLY_FOLDERS = "ws_readonly_folders"
         private const val KEY_CONFIG_UPDATED_AT = "ws_config_updated_at"
         private const val KEY_CONFIG_LAST_HASH = "ws_config_last_hash"
+        private const val KEY_PROFILE_LAST_SYNCED_AT = "profile_last_synced_at"
+        private const val KEY_PROFILE_APPDATA_FILE_ID = "profile_appdata_file_id"
+        private const val KEY_PROFILE_WS_FILE_ID = "profile_ws_file_id"
+        private const val KEY_FAVORITE_FONTS_UPDATED_AT = "favorite_fonts_updated_at"
+        private const val KEY_REMOVED_DEVICES_JSON = "removed_devices_json"
+        private const val KEY_BOOK_UPDATED_AT_JSON = "book_updated_at_json"
+        private const val KEY_DELETED_BOOKS_JSON = "deleted_books_json"
+        private const val KEY_DELETED_BOOKMARKS_JSON = "deleted_bookmarks_json"
+        private const val KEY_HIGHLIGHT_UPDATED_AT_JSON = "highlight_updated_at_json"
+        private const val KEY_DELETED_HIGHLIGHTS_JSON = "deleted_highlights_json"
+        private const val KEY_PLAYLIST_UPDATED_AT_JSON = "playlist_updated_at_json"
+        private const val KEY_DELETED_PLAYLISTS_JSON = "deleted_playlists_json"
+        private const val KEY_DELETED_NOTEBOOKS_JSON = "deleted_notebooks_json"
+        private const val KEY_FAVORITE_BOOKS_JSON = "favorite_books_json"
     }
 }
