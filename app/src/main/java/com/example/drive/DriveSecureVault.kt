@@ -25,6 +25,9 @@ class DriveSecureVault(context: Context) {
     private val _authSnapshot = MutableStateFlow(readSnapshot())
     val authSnapshot: StateFlow<DriveAuthSnapshot> = _authSnapshot.asStateFlow()
 
+    private val _workspaceSnapshot = MutableStateFlow(readWorkspaceSnapshot())
+    val workspaceSnapshot: StateFlow<LumaDriveWorkspaceState> = _workspaceSnapshot.asStateFlow()
+
     fun getClientId(): String = readDecrypted(KEY_CLIENT_ID)
     fun getApiKey(): String = readDecrypted(KEY_API_KEY)
     fun getAccessToken(): String = readDecrypted(KEY_ACCESS_TOKEN)
@@ -79,6 +82,59 @@ class DriveSecureVault(context: Context) {
         return state to verifier
     }
 
+    fun getWorkspaceSnapshot(): LumaDriveWorkspaceState = _workspaceSnapshot.value
+
+    fun saveWorkspaceIds(
+        rootFolderId: String,
+        librosFolderId: String,
+        cuadernosFolderId: String,
+        seriesFileId: String,
+        configFileId: String,
+        ownerEmail: String,
+        lastProvisionedAtMs: Long = System.currentTimeMillis()
+    ) {
+        prefs.edit()
+            .putString(KEY_WS_ROOT_ID, rootFolderId.trim())
+            .putString(KEY_WS_LIBROS_ID, librosFolderId.trim())
+            .putString(KEY_WS_CUADERNOS_ID, cuadernosFolderId.trim())
+            .putString(KEY_WS_SERIES_ID, seriesFileId.trim())
+            .putString(KEY_WS_CONFIG_ID, configFileId.trim())
+            .putString(KEY_WS_OWNER_EMAIL, ownerEmail.trim())
+            .putLong(KEY_WS_PROVISIONED_AT, lastProvisionedAtMs)
+            .apply()
+        _workspaceSnapshot.value = readWorkspaceSnapshot()
+    }
+
+    fun getReadOnlyFolderIds(): Set<String> =
+        prefs.getStringSet(KEY_READONLY_FOLDERS, emptySet())?.toSet() ?: emptySet()
+
+    fun setFoldersReadOnly(folderIds: Set<String>) {
+        prefs.edit().putStringSet(KEY_READONLY_FOLDERS, folderIds.toSet()).apply()
+        _workspaceSnapshot.value = readWorkspaceSnapshot()
+    }
+
+    fun addReadOnlyFolderId(folderId: String) {
+        val next = getReadOnlyFolderIds().toMutableSet().apply { add(folderId) }
+        setFoldersReadOnly(next)
+    }
+
+    fun removeReadOnlyFolderId(folderId: String) {
+        val next = getReadOnlyFolderIds().toMutableSet().apply { remove(folderId) }
+        setFoldersReadOnly(next)
+    }
+
+    fun getConfigUpdatedAtMs(): Long = prefs.getLong(KEY_CONFIG_UPDATED_AT, 0L)
+
+    fun setConfigUpdatedAtMs(ts: Long) {
+        prefs.edit().putLong(KEY_CONFIG_UPDATED_AT, ts).apply()
+    }
+
+    fun getLastSyncedConfigHash(): String = prefs.getString(KEY_CONFIG_LAST_HASH, "").orEmpty()
+
+    fun setLastSyncedConfigHash(hash: String) {
+        prefs.edit().putString(KEY_CONFIG_LAST_HASH, hash).apply()
+    }
+
     fun clearAuthTokens() {
         prefs.edit()
             .remove(KEY_ACCESS_TOKEN)
@@ -89,6 +145,21 @@ class DriveSecureVault(context: Context) {
             .remove(KEY_PKCE_VERIFIER)
             .apply()
         refreshSnapshot()
+    }
+
+    fun clearWorkspaceMetadata() {
+        prefs.edit()
+            .remove(KEY_WS_ROOT_ID)
+            .remove(KEY_WS_LIBROS_ID)
+            .remove(KEY_WS_CUADERNOS_ID)
+            .remove(KEY_WS_SERIES_ID)
+            .remove(KEY_WS_CONFIG_ID)
+            .remove(KEY_WS_OWNER_EMAIL)
+            .remove(KEY_WS_PROVISIONED_AT)
+            .remove(KEY_CONFIG_UPDATED_AT)
+            .remove(KEY_CONFIG_LAST_HASH)
+            .apply()
+        _workspaceSnapshot.value = readWorkspaceSnapshot()
     }
 
     private fun refreshSnapshot() {
@@ -109,6 +180,17 @@ class DriveSecureVault(context: Context) {
             syncMode = getSyncMode()
         )
     }
+
+    private fun readWorkspaceSnapshot(): LumaDriveWorkspaceState = LumaDriveWorkspaceState(
+        rootFolderId = prefs.getString(KEY_WS_ROOT_ID, "").orEmpty(),
+        librosFolderId = prefs.getString(KEY_WS_LIBROS_ID, "").orEmpty(),
+        cuadernosFolderId = prefs.getString(KEY_WS_CUADERNOS_ID, "").orEmpty(),
+        seriesFileId = prefs.getString(KEY_WS_SERIES_ID, "").orEmpty(),
+        configFileId = prefs.getString(KEY_WS_CONFIG_ID, "").orEmpty(),
+        ownerEmail = prefs.getString(KEY_WS_OWNER_EMAIL, "").orEmpty(),
+        lastProvisionedAtMs = prefs.getLong(KEY_WS_PROVISIONED_AT, 0L),
+        readOnlyFolderIds = getReadOnlyFolderIds()
+    )
 
     private fun writeEncrypted(key: String, plain: String) {
         if (plain.isEmpty()) {
@@ -204,5 +286,15 @@ class DriveSecureVault(context: Context) {
         private const val KEY_SYNC_MODE = "sync_mode"
         private const val KEY_PKCE_STATE = "pkce_state"
         private const val KEY_PKCE_VERIFIER = "pkce_verifier"
+        private const val KEY_WS_ROOT_ID = "ws_root_id"
+        private const val KEY_WS_LIBROS_ID = "ws_libros_id"
+        private const val KEY_WS_CUADERNOS_ID = "ws_cuadernos_id"
+        private const val KEY_WS_SERIES_ID = "ws_series_id"
+        private const val KEY_WS_CONFIG_ID = "ws_config_id"
+        private const val KEY_WS_OWNER_EMAIL = "ws_owner_email"
+        private const val KEY_WS_PROVISIONED_AT = "ws_provisioned_at"
+        private const val KEY_READONLY_FOLDERS = "ws_readonly_folders"
+        private const val KEY_CONFIG_UPDATED_AT = "ws_config_updated_at"
+        private const val KEY_CONFIG_LAST_HASH = "ws_config_last_hash"
     }
 }

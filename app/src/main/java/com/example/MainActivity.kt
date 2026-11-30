@@ -211,15 +211,28 @@ class MainActivity : ComponentActivity() {
     private fun handleDriveOAuthIntentIfPresent(intent: Intent?): Boolean {
         if (intent == null || intent.action != Intent.ACTION_VIEW) return false
         val uri = intent.data ?: return false
-        if (uri.scheme != GoogleDriveAuthManager.REDIRECT_SCHEME || uri.host != GoogleDriveAuthManager.REDIRECT_HOST) {
+        val expectedPath = "/${GoogleDriveAuthManager.REDIRECT_HOST}"
+        val matchesRedirect = uri.scheme == GoogleDriveAuthManager.REDIRECT_SCHEME &&
+            (uri.path == expectedPath || uri.host == GoogleDriveAuthManager.REDIRECT_HOST)
+        if (!matchesRedirect) {
             return false
         }
+        android.util.Log.i(
+            "LumaCloudAuth",
+            "MainActivity intercepted OAuth redirect: scheme=${uri.scheme}, host=${uri.host}, path=${uri.path}, hasCode=${!uri.getQueryParameter("code").isNullOrBlank()}, error=${uri.getQueryParameter("error")}"
+        )
         val consumed = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
         setIntent(consumed)
         lifecycleScope.launch(Dispatchers.IO) {
-            DriveRepository.getInstance(applicationContext).handleAuthRedirect(uri)
+            val result = DriveRepository.getInstance(applicationContext).handleAuthRedirect(uri)
+            result.onSuccess { email ->
+                android.util.Log.i("LumaCloudAuth", "Google OAuth login succeeded for $email")
+            }.onFailure { err ->
+                android.util.Log.e("LumaCloudAuth", "Google OAuth callback processing failed: ${err.message}")
+                cloudAccountManager.recordError("OAuthCallback", err.message ?: "Callback error")
+            }
             cloudAccountManager.onOAuthCallbackHandled()
         }
         return true

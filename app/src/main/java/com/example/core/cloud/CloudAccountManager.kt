@@ -1,10 +1,17 @@
 package com.example.core.cloud
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
 import com.example.drive.DriveRepository
 import com.example.drive.DriveSyncMode
+import com.example.drive.GoogleDriveAuthManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -105,6 +112,7 @@ class CloudAccountManager private constructor(
     private val _awaitingOAuthCallback = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val errorLogs: StateFlow<List<CloudErrorLogEntry>> = _errorLogs.asStateFlow()
+    val workspaceState: StateFlow<com.example.drive.LumaDriveWorkspaceState> = driveRepo.workspaceState
 
     val uiState: StateFlow<CloudAccountUiState> = combine(
         combine(_hasCompletedWelcome, _skippedOffline, _customDisplayName, _currentDeviceName, _devices) {
@@ -239,22 +247,26 @@ class CloudAccountManager private constructor(
     init {
         // Asynchronous readiness initialization: seeds Client ID from env BuildConfig (never user-entered)
         scope.launch {
-            val envClientId = CloudPublicConfig.resolveGoogleClientId()
+            val (envClientId, source) = CloudPublicConfig.resolveGoogleClientIdWithSource()
             if (envClientId.isNotBlank()) {
+                Log.i(
+                    TAG,
+                    "Initialized OAuth client from $source: ${CloudPublicConfig.maskClientId(envClientId)} (redirectUri=${GoogleDriveAuthManager.REDIRECT_URI})"
+                )
                 driveRepo.saveClientConfigurationQuietly(
                     clientId = envClientId,
                     apiKey = driveRepo.vault.getApiKey(),
-                    useMinimalScope = true
+                    useMinimalScope = false
                 )
             } else if (driveRepo.vault.getClientId().isBlank()) {
-                android.util.Log.w(
-                    "LumaCloudAuth",
-                    "VITE_GOOGLE_CLIENT_ID is not configured in .env / Secrets. Google Sign-In will report unavailable."
+                Log.w(
+                    TAG,
+                    "Neither ANDROID_GOOGLE_CLIENT_ID nor VITE_GOOGLE_CLIENT_ID is configured in .env / Secrets. Google Sign-In will report unavailable."
                 )
             }
             _isAuthClientReady.value = true
         }
-        // Automatically mark Welcome complete and clear launch spinner once OAuth finishes
+        // Automatically mark Welcome complete, clear launch spinner, and ensure LUMA/ workspace once OAuth finishes
         scope.launch {
             driveRepo.authSnapshot.collect { snap ->
                 if (snap.isSignedIn) {
@@ -263,6 +275,9 @@ class CloudAccountManager private constructor(
                     _manualError.value = null
                     if (!_hasCompletedWelcome.value) {
                         markWelcomeCompleted(skippedOffline = false)
+                    }
+                    if (!driveRepo.workspaceState.value.isProvisioned && driveRepo.isOnline.value) {
+                        driveRepo.ensureLumaWorkspaceProvisioned(forceRefresh = false)
                     }
                 }
             }
@@ -309,7 +324,7 @@ class CloudAccountManager private constructor(
     }
 
     /**
-     * Direct Google Sign-In flow (used identically from Welcome, Mi cuenta, and Ajustes -> Fuentes).
+     * Direct Google Sign-In flow via Android Custom Tabs + PKCE (fallback to system browser ACTION_VIEW).
      * Never prompts users to enter a Client ID and skips any intermediate consent screen.
      */
     fun launchDirectGoogleSignIn(context: Context): Result<Unit> {
@@ -317,21 +332,26 @@ class CloudAccountManager private constructor(
             return Result.failure(IllegalStateException("Google aún se está preparando. Espera un momento."))
         }
 
-        val envClientId = CloudPublicConfig.resolveGoogleClientId()
-        if (envClientId.isNotBlank()) {
+        val (envClientId, clientIdSource) = CloudPublicConfig.resolveGoogleClientIdWithSource()
+        val effectiveClientId = if (envClientId.isNotBlank()) {
             driveRepo.saveClientConfigurationQuietly(
                 clientId = envClientId,
                 apiKey = driveRepo.vault.getApiKey(),
-                useMinimalScope = true
+                useMinimalScope = false
             )
-        } else if (driveRepo.vault.getClientId().isBlank()) {
-            android.util.Log.e(
-                "LumaCloudAuth",
-                "Google Sign-In unavailable: VITE_GOOGLE_CLIENT_ID is missing in .env / BuildConfig."
+            envClientId
+        } else {
+            driveRepo.vault.getClientId()
+        }
+
+        if (effectiveClientId.isBlank()) {
+            Log.e(
+                TAG,
+                "Google Sign-In unavailable: neither ANDROID_GOOGLE_CLIENT_ID nor VITE_GOOGLE_CLIENT_ID is configured in .env / BuildConfig."
             )
             val userMsg = "El inicio de sesión no está disponible en este momento"
             _manualError.value = userMsg
-            recordError("Config", "VITE_GOOGLE_CLIENT_ID missing")
+            recordError("Config", "ANDROID_GOOGLE_CLIENT_ID & VITE_GOOGLE_CLIENT_ID missing")
             return Result.failure(IllegalStateException(userMsg))
         }
 
@@ -345,7 +365,7 @@ class CloudAccountManager private constructor(
         _manualError.value = null
         _isLaunchingSignIn.value = true
         val intentResult = googleProvider.buildSignInIntent()
-        val intent = intentResult.getOrElse { err ->
+        val authViewIntent = intentResult.getOrElse { err ->
             _isLaunchingSignIn.value = false
             val friendly = mapFriendlyCloudError(err.message)
             _manualError.value = friendly
@@ -353,20 +373,94 @@ class CloudAccountManager private constructor(
             return Result.failure(IllegalStateException(friendly))
         }
 
+        val authUri = authViewIntent.data
+            ?: run {
+                _isLaunchingSignIn.value = false
+                val msg = "URL de autorización inválida para Google OAuth."
+                _manualError.value = msg
+                recordError("GoogleSignIn", msg)
+                return Result.failure(IllegalStateException(msg))
+            }
+
+        val isActivityContext = context is Activity
+        val pm = context.packageManager
+        val probeIntent = Intent(Intent.ACTION_VIEW, authUri).addCategory(Intent.CATEGORY_BROWSABLE)
+        val visibleBrowsers = runCatching {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                .mapNotNull { it.activityInfo?.packageName }
+                .distinct()
+        }.getOrDefault(emptyList())
+        val customTabsPackage = runCatching {
+            CustomTabsClient.getPackageName(context, emptyList())
+        }.getOrNull()
+
+        val maskedClient = CloudPublicConfig.maskClientId(effectiveClientId)
+        val resolvedSource = if (envClientId.isNotBlank()) clientIdSource else "VAULT_CACHED"
+        Log.i(
+            TAG,
+            "Launching Google OAuth: source=$resolvedSource, clientId=$maskedClient, redirectUri=${GoogleDriveAuthManager.REDIRECT_URI}, " +
+                "customTabsPkg=$customTabsPackage, visibleBrowsers=$visibleBrowsers, isActivityContext=$isActivityContext"
+        )
+
+        // 1. Prefer Chrome Custom Tabs (keeps session inside app task & returns cleanly via singleTop redirect)
+        if (!customTabsPackage.isNullOrBlank()) {
+            val customTabsResult = runCatching {
+                val ctIntent = CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .build()
+                ctIntent.intent.setPackage(customTabsPackage)
+                if (!isActivityContext) {
+                    ctIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                _awaitingOAuthCallback.set(true)
+                ctIntent.launchUrl(context, authUri)
+            }
+            if (customTabsResult.isSuccess) {
+                Log.i(TAG, "Custom Tabs launched successfully via package=$customTabsPackage")
+                return Result.success(Unit)
+            } else {
+                _awaitingOAuthCallback.set(false)
+                Log.w(
+                    TAG,
+                    "Custom Tabs launch failed for pkg=$customTabsPackage; falling back to ACTION_VIEW browser intent.",
+                    customTabsResult.exceptionOrNull()
+                )
+            }
+        }
+
+        // 2. Fallback to standard ACTION_VIEW browser intent (let Android resolve even if PackageManager query filtered)
         return runCatching {
-            val resolved = intent.resolveActivity(context.packageManager)
-            if (resolved == null) {
-                throw android.content.ActivityNotFoundException("No browser handler for Google OAuth")
+            val browserIntent = Intent(Intent.ACTION_VIEW, authUri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (visibleBrowsers.isNotEmpty()) {
+                    setPackage(visibleBrowsers.first())
+                }
+                if (!isActivityContext) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
             _awaitingOAuthCallback.set(true)
-            context.startActivity(intent)
+            context.startActivity(browserIntent)
+            Log.i(
+                TAG,
+                "Fallback ACTION_VIEW launched: pkg=${browserIntent.`package`}, flags=0x${Integer.toHexString(browserIntent.flags)}"
+            )
+            Unit
         }.onFailure { err ->
             _awaitingOAuthCallback.set(false)
             _isLaunchingSignIn.value = false
-            android.util.Log.e("LumaCloudAuth", "Unable to open Google OAuth window", err)
-            val blockedMsg = "La ventana de Google fue bloqueada o no hay un navegador compatible disponible."
-            _manualError.value = blockedMsg
-            recordError("GoogleSignIn", blockedMsg)
+            val diag = "cause=${err.javaClass.simpleName}(${err.message}), intent=ACTION_VIEW/https, " +
+                "redirectUri=${GoogleDriveAuthManager.REDIRECT_URI}, clientId=$maskedClient ($resolvedSource), " +
+                "customTabsPkg=$customTabsPackage, visibleBrowsers=$visibleBrowsers"
+            Log.e(TAG, "Google OAuth browser launch failed: $diag", err)
+            val userMsg = if (err is ActivityNotFoundException) {
+                "No se encontró un navegador compatible para abrir Google OAuth (revisa Chrome/navegador predeterminado)."
+            } else {
+                "No se pudo abrir la ventana de Google (${err.javaClass.simpleName})."
+            }
+            _manualError.value = userMsg
+            recordError("GoogleSignIn", "$userMsg [$diag]")
         }
     }
 
@@ -420,6 +514,7 @@ class CloudAccountManager private constructor(
      */
     suspend fun disconnectAndClearLocalCloudData() {
         driveRepo.signOut()
+        driveRepo.clearLocalWorkspaceStateKeepFiles()
         _manualError.value = null
         _customDisplayName.value = ""
         prefs.edit()
@@ -474,6 +569,8 @@ class CloudAccountManager private constructor(
         return when {
             lower.contains("no está disponible en este momento") ->
                 "El inicio de sesión no está disponible en este momento"
+            lower.contains("redirect_uri_mismatch") || lower.contains("custom uri") ->
+                "El Client ID OAuth no acepta el redirect móvil (${GoogleDriveAuthManager.REDIRECT_URI}). Usa un cliente OAuth tipo Android con Custom URI scheme habilitado."
             lower.contains("popup_blocked") || lower.contains("bloquead") || lower.contains("activitynotfound") ->
                 "La ventana de Google fue bloqueada o no hay un navegador compatible disponible."
             lower.contains("popup_closed") || lower.contains("user_cancelled") || lower.contains("cerraste la ventana") ->
@@ -485,7 +582,7 @@ class CloudAccountManager private constructor(
             lower.contains("storagequotaexceeded") || lower.contains("quota") ->
                 "Sin espacio suficiente en tu Google Drive."
             lower.contains("client id") || lower.contains("vite_google_client_id") -> {
-                android.util.Log.e("LumaCloudAuth", "Missing client id configuration: $raw")
+                Log.e(TAG, "Missing client id configuration: $raw")
                 "El inicio de sesión no está disponible en este momento"
             }
             lower.contains("unable to resolve host") || lower.contains("sin internet") || lower.contains("sin conexión") ->
@@ -584,6 +681,7 @@ class CloudAccountManager private constructor(
     )
 
     companion object {
+        private const val TAG = "LumaCloudAuth"
         private const val PREFS_NAME = "luma_cloud_account_v1"
         private const val KEY_WELCOME_DONE = "welcome_completed"
         private const val KEY_SKIPPED_OFFLINE = "welcome_skipped_offline"

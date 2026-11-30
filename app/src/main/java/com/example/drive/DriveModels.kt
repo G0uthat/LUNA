@@ -230,6 +230,9 @@ interface DriveDao {
     @Query("DELETE FROM drive_files WHERE sourceId = :sourceId AND parentFolderId = :parentFolderId AND driveFileId NOT IN (:keepIds)")
     suspend fun pruneMissingFolderFiles(sourceId: Long, parentFolderId: String, keepIds: List<String>)
 
+    @Query("DELETE FROM drive_files WHERE sourceId = :sourceId AND parentFolderId = :parentFolderId")
+    suspend fun clearFolderFiles(sourceId: Long, parentFolderId: String)
+
     @Query("UPDATE drive_files SET localFilePath = '', syncStatus = 'CLOUD_ONLY', localModifiedAt = 0 WHERE driveFileId = :driveFileId")
     suspend fun clearLocalCopy(driveFileId: String)
 
@@ -265,6 +268,42 @@ data class DriveAuthSnapshot(
     val useMinimalDriveFileScope: Boolean = false,
     val syncMode: DriveSyncMode = DriveSyncMode.WIFI_ONLY
 )
+
+data class LumaDriveWorkspaceState(
+    val rootFolderId: String = "",
+    val librosFolderId: String = "",
+    val cuadernosFolderId: String = "",
+    val seriesFileId: String = "",
+    val configFileId: String = "",
+    val ownerEmail: String = "",
+    val lastProvisionedAtMs: Long = 0L,
+    val isProvisioning: Boolean = false,
+    val lastError: String? = null,
+    val readOnlyFolderIds: Set<String> = emptySet()
+) {
+    val isProvisioned: Boolean
+        get() = rootFolderId.isNotBlank() &&
+            librosFolderId.isNotBlank() &&
+            cuadernosFolderId.isNotBlank() &&
+            seriesFileId.isNotBlank() &&
+            configFileId.isNotBlank()
+
+    val rootWebUrl: String
+        get() = if (rootFolderId.isNotBlank()) {
+            "https://drive.google.com/drive/folders/$rootFolderId"
+        } else {
+            "https://drive.google.com/drive/my-drive"
+        }
+
+    fun isManagedWorkspaceFolder(folderId: String): Boolean {
+        if (folderId.isBlank()) return false
+        return folderId == rootFolderId || folderId == librosFolderId || folderId == cuadernosFolderId
+    }
+
+    fun isReadOnlySource(folderId: String): Boolean {
+        return folderId in readOnlyFolderIds && !isManagedWorkspaceFolder(folderId)
+    }
+}
 
 data class DriveTransferProgress(
     val transferId: String,

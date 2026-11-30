@@ -167,6 +167,273 @@ class GoogleDriveApiClient(
         }
     }
 
+    suspend fun itemExistsAndNotTrashed(driveFileId: String): Boolean = withContext(Dispatchers.IO) {
+        if (!DriveFolderLinkParser.isValidDriveId(driveFileId)) return@withContext false
+        runCatching {
+            executeWithRetry(requireWrite = false) { authHeader, _ ->
+                val url = "$DRIVE_API_BASE/files/$driveFileId".toHttpUrl().newBuilder()
+                    .addQueryParameter("fields", "id,trashed")
+                    .addQueryParameter("supportsAllDrives", "true")
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .apply { if (!authHeader.isNullOrBlank()) header("Authorization", authHeader) }
+                    .get()
+                    .build()
+                val json = executeJsonRequest(req)
+                !json.optBoolean("trashed", false) && json.optString("id").isNotBlank()
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Finds a deterministic canonical child (oldest by createdTime) in [parentId] matching [lumaRole]
+     * in appProperties first, then falling back to exact [name] (and optional case-insensitive root alias).
+     */
+    suspend fun findItemInParent(
+        parentId: String,
+        name: String,
+        mimeType: String? = null,
+        lumaRole: String? = null
+    ): RemoteDriveFile? = withContext(Dispatchers.IO) {
+        executeWithRetry(requireWrite = false) { authHeader, _ ->
+            fun queryOne(q: String): RemoteDriveFile? {
+                val url = "$DRIVE_API_BASE/files".toHttpUrl().newBuilder()
+                    .addQueryParameter("q", q)
+                    .addQueryParameter(
+                        "fields",
+                        "files(id,name,mimeType,size,modifiedTime,md5Checksum,thumbnailLink,parents,appProperties)"
+                    )
+                    .addQueryParameter("pageSize", "10")
+                    .addQueryParameter("orderBy", "createdTime asc")
+                    .addQueryParameter("supportsAllDrives", "true")
+                    .addQueryParameter("includeItemsFromAllDrives", "true")
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .apply { if (!authHeader.isNullOrBlank()) header("Authorization", authHeader) }
+                    .get()
+                    .build()
+                val arr = executeJsonRequest(req, folderContext = true).optJSONArray("files") ?: return null
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val parsed = parseRemoteFile(obj, fallbackParent = parentId)
+                    if (parsed.id.isNotBlank()) return parsed
+                }
+                return null
+            }
+
+            val escapedParent = escapeDriveQueryLiteral(parentId)
+            val mimeClause = if (!mimeType.isNullOrBlank()) " and mimeType = '${escapeDriveQueryLiteral(mimeType)}'" else ""
+
+            if (!lumaRole.isNullOrBlank()) {
+                val byRole = queryOne(
+                    "'$escapedParent' in parents and appProperties has { key='lumaRole' and value='${escapeDriveQueryLiteral(lumaRole)}' } and trashed = false$mimeClause"
+                )
+                if (byRole != null) return@executeWithRetry byRole
+            }
+
+            val byName = queryOne(
+                "'$escapedParent' in parents and name = '${escapeDriveQueryLiteral(name)}' and trashed = false$mimeClause"
+            )
+            if (byName != null) return@executeWithRetry byName
+
+            if (parentId == "root" && name.equals("LUMA", ignoreCase = true)) {
+                val byLegacyCase = queryOne(
+                    "'root' in parents and name = 'Luma' and trashed = false$mimeClause"
+                )
+                if (byLegacyCase != null) return@executeWithRetry byLegacyCase
+            }
+            null
+        }
+    }
+
+    /**
+     * Finds or creates a folder inside [parentId] tagged with `appProperties.lumaRole = [lumaRole]`
+     * so multiple devices converge on the exact same folder without creating duplicates.
+     */
+    suspend fun ensureFolder(
+        name: String,
+        parentId: String,
+        lumaRole: String
+    ): RemoteDriveFolderInfo = withContext(Dispatchers.IO) {
+        val existing = findItemInParent(
+            parentId = parentId,
+            name = name,
+            mimeType = DriveFileKind.FOLDER_MIME,
+            lumaRole = lumaRole
+        )
+        if (existing != null) {
+            runCatching {
+                patchAppProperties(existing.id, mapOf("lumaApp" to "luma", "lumaRole" to lumaRole))
+            }
+            return@withContext RemoteDriveFolderInfo(
+                folderId = existing.id,
+                name = existing.name,
+                canEdit = true
+            )
+        }
+
+        executeWithRetry(requireWrite = true) { authHeader, _ ->
+            val metadata = JSONObject().apply {
+                put("name", name)
+                put("mimeType", DriveFileKind.FOLDER_MIME)
+                put("parents", org.json.JSONArray().put(parentId))
+                put(
+                    "appProperties",
+                    JSONObject().apply {
+                        put("lumaApp", "luma")
+                        put("lumaRole", lumaRole)
+                    }
+                )
+            }
+            val url = "$DRIVE_API_BASE/files?supportsAllDrives=true&fields=id,name,mimeType,parents"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", authHeader!!)
+                .post(metadata.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val json = executeJsonRequest(req, folderContext = true)
+            RemoteDriveFolderInfo(
+                folderId = json.optString("id"),
+                name = json.optString("name", name).ifBlank { name },
+                canEdit = true
+            )
+        }
+    }
+
+    suspend fun patchAppProperties(driveFileId: String, props: Map<String, String>) = withContext(Dispatchers.IO) {
+        if (!DriveFolderLinkParser.isValidDriveId(driveFileId) || props.isEmpty()) return@withContext
+        executeWithRetry(requireWrite = true) { authHeader, _ ->
+            val propsObj = JSONObject().apply {
+                props.forEach { (k, v) -> put(k, v) }
+            }
+            val body = JSONObject().put("appProperties", propsObj).toString().toRequestBody(JSON_MEDIA_TYPE)
+            val url = "$DRIVE_API_BASE/files/$driveFileId?supportsAllDrives=true&fields=id"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", authHeader!!)
+                .patch(body)
+                .build()
+            executeJsonRequest(req)
+            Unit
+        }
+    }
+
+    suspend fun readSmallTextFile(driveFileId: String): String = withContext(Dispatchers.IO) {
+        if (!DriveFolderLinkParser.isValidDriveId(driveFileId)) {
+            throw DriveApiException(400, "ID de archivo inválido.")
+        }
+        executeWithRetry(requireWrite = false) { authHeader, _ ->
+            val url = "$DRIVE_API_BASE/files/$driveFileId".toHttpUrl().newBuilder()
+                .addQueryParameter("alt", "media")
+                .addQueryParameter("supportsAllDrives", "true")
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .apply { if (!authHeader.isNullOrBlank()) header("Authorization", authHeader) }
+                .get()
+                .build()
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw mapHttpError(resp.code, body)
+                    body
+                }
+            } catch (e: IOException) {
+                throw DriveApiException(0, "Sin conexión para leer archivo de configuración.", isOffline = true, cause = e)
+            }
+        }
+    }
+
+    suspend fun upsertJsonFile(
+        name: String,
+        parentId: String,
+        lumaRole: String,
+        jsonContent: String,
+        existingFileId: String? = null
+    ): RemoteDriveFile = withContext(Dispatchers.IO) {
+        val targetId = existingFileId?.takeIf { DriveFolderLinkParser.isValidDriveId(it) }
+            ?: findItemInParent(parentId = parentId, name = name, mimeType = "application/json", lumaRole = lumaRole)?.id
+        val bytes = jsonContent.toByteArray(Charsets.UTF_8)
+        executeWithRetry(requireWrite = true) { authHeader, _ ->
+            val meta = JSONObject().apply {
+                put("name", name)
+                put("mimeType", "application/json")
+                if (targetId == null) {
+                    put("parents", org.json.JSONArray().put(parentId))
+                }
+                put(
+                    "appProperties",
+                    JSONObject().apply {
+                        put("lumaApp", "luma")
+                        put("lumaRole", lumaRole)
+                    }
+                )
+            }
+            val initUrl = if (targetId != null) {
+                "$DRIVE_UPLOAD_BASE/files/$targetId?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,md5Checksum,thumbnailLink,parents"
+            } else {
+                "$DRIVE_UPLOAD_BASE/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,md5Checksum,thumbnailLink,parents"
+            }
+            val initReq = Request.Builder()
+                .url(initUrl)
+                .header("Authorization", authHeader!!)
+                .header("X-Upload-Content-Type", "application/json")
+                .header("X-Upload-Content-Length", bytes.size.toString())
+                .let {
+                    val body = meta.toString().toRequestBody(JSON_MEDIA_TYPE)
+                    if (targetId != null) it.patch(body) else it.post(body)
+                }
+                .build()
+            val uploadUrl = try {
+                httpClient.newCall(initReq).execute().use { resp ->
+                    if (!resp.isSuccessful) throw mapHttpError(resp.code, resp.body?.string().orEmpty())
+                    resp.header("Location")
+                        ?: throw DriveApiException(500, "Google Drive no devolvió URL de subida para $name.")
+                }
+            } catch (e: IOException) {
+                throw DriveApiException(0, "Sin conexión para guardar $name en Drive.", isOffline = true, cause = e)
+            }
+            val putReq = Request.Builder()
+                .url(uploadUrl)
+                .header("Content-Range", if (bytes.isEmpty()) "bytes */0" else "bytes 0-${bytes.size - 1}/${bytes.size}")
+                .put(bytes.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            try {
+                httpClient.newCall(putReq).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw mapHttpError(resp.code, raw)
+                    parseRemoteFile(JSONObject(raw), fallbackParent = parentId)
+                }
+            } catch (e: IOException) {
+                throw DriveApiException(0, "Sin conexión al actualizar $name en Drive.", isOffline = true, cause = e)
+            }
+        }
+    }
+
+    suspend fun copyFileToFolder(
+        driveFileId: String,
+        targetParentFolderId: String
+    ): RemoteDriveFile = withContext(Dispatchers.IO) {
+        if (!DriveFolderLinkParser.isValidDriveId(driveFileId) || !DriveFolderLinkParser.isValidDriveId(targetParentFolderId)) {
+            throw DriveApiException(400, "ID de archivo o carpeta destino inválido.")
+        }
+        executeWithRetry(requireWrite = true) { authHeader, _ ->
+            val body = JSONObject()
+                .put("parents", org.json.JSONArray().put(targetParentFolderId))
+                .toString()
+                .toRequestBody(JSON_MEDIA_TYPE)
+            val url = "$DRIVE_API_BASE/files/$driveFileId/copy?supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,md5Checksum,thumbnailLink,parents"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", authHeader!!)
+                .post(body)
+                .build()
+            parseRemoteFile(executeJsonRequest(req), fallbackParent = targetParentFolderId)
+        }
+    }
+
     suspend fun getFileMetadata(driveFileId: String): RemoteDriveFile = withContext(Dispatchers.IO) {
         if (!DriveFolderLinkParser.isValidDriveId(driveFileId)) {
             throw DriveApiException(400, "ID de archivo inválido.")
@@ -636,6 +903,9 @@ class GoogleDriveApiClient(
         }
         return 0L
     }
+
+    private fun escapeDriveQueryLiteral(value: String): String =
+        value.replace("\\", "\\\\").replace("'", "\\'")
 
     class DownloadCancelledException : Exception("Descarga cancelada por el usuario")
 

@@ -6,10 +6,22 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import androidx.annotation.VisibleForTesting
+import com.example.core.cloud.CloudPublicConfig
 import com.example.data.local.DocumentEntity
 import com.example.data.local.FolioDatabase
 import com.example.data.local.FolioRepository
+import com.example.data.local.PlaylistDocumentCrossRef
+import com.example.data.local.PlaylistEntity
+import com.example.data.local.PreferencesRepository
+import com.example.data.model.BookmarkDockSide
 import com.example.data.model.DocumentFormat
+import com.example.data.model.PageAnimationMode
+import com.example.data.model.ReaderFont
+import com.example.data.model.ReaderMenuStyle
+import com.example.data.model.ReaderPreferences
+import com.example.data.model.ReadingTheme
+import com.example.data.model.TextAlignOption
 import com.example.engine.CoverManager
 import com.example.engine.DocumentParser
 import com.example.notebook.data.NotebookRepository
@@ -18,11 +30,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class DriveConflictResolution {
@@ -46,7 +68,10 @@ sealed interface DriveOpenTarget {
  * - Resumable uploads for books & `.luma` notebooks + conflict detection & resolution
  * - Offline sync queue with automatic ConnectivityManager network/Wi-Fi retry
  */
-class DriveRepository private constructor(private val appContext: Context) {
+class DriveRepository private constructor(
+    private val appContext: Context,
+    customHttpClient: OkHttpClient? = null
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val db = FolioDatabase.getInstance(appContext)
@@ -55,8 +80,16 @@ class DriveRepository private constructor(private val appContext: Context) {
     private val notebookRepository = NotebookRepository(appContext, db.notebookDao())
 
     val vault = DriveSecureVault(appContext)
-    val authManager = GoogleDriveAuthManager(appContext, vault)
-    val apiClient = GoogleDriveApiClient(vault, authManager)
+    val authManager = if (customHttpClient != null) {
+        GoogleDriveAuthManager(appContext, vault, customHttpClient)
+    } else {
+        GoogleDriveAuthManager(appContext, vault)
+    }
+    val apiClient = if (customHttpClient != null) {
+        GoogleDriveApiClient(vault, authManager, customHttpClient)
+    } else {
+        GoogleDriveApiClient(vault, authManager)
+    }
 
     val authSnapshot: StateFlow<DriveAuthSnapshot> = vault.authSnapshot
     val sources: Flow<List<DriveSourceEntity>> = driveDao.observeSources()
@@ -90,6 +123,24 @@ class DriveRepository private constructor(private val appContext: Context) {
 
     private val transferPaused = AtomicBoolean(false)
     private val transferCancelled = AtomicBoolean(false)
+
+    private val workspaceMutex = Mutex()
+    private val _isProvisioningWorkspace = MutableStateFlow(false)
+    private val _workspaceError = MutableStateFlow<String?>(null)
+    @Volatile
+    private var lastVerifiedWorkspaceSessionMs: Long = 0L
+
+    val workspaceState: StateFlow<LumaDriveWorkspaceState> = combine(
+        vault.workspaceSnapshot,
+        _isProvisioningWorkspace,
+        _workspaceError
+    ) { snap, busy, err ->
+        snap.copy(isProvisioning = busy, lastError = err)
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = vault.getWorkspaceSnapshot()
+    )
 
     init {
         registerNetworkMonitor()
@@ -127,6 +178,10 @@ class DriveRepository private constructor(private val appContext: Context) {
         val result = authManager.handleAuthorizationCallback(uri)
         result.onSuccess { email ->
             postStatus("Conectado a Google Drive ($email)")
+            val ws = ensureLumaWorkspaceProvisioned(forceRefresh = true).getOrNull()
+            if (ws != null) {
+                syncSeriesAndConfigMetadata(ws)
+            }
             refreshAllEnabledSources()
             processSyncQueue()
         }.onFailure { err ->
@@ -139,6 +194,10 @@ class DriveRepository private constructor(private val appContext: Context) {
         val result = authManager.connectWithManualTokenOrRedirect(input)
         result.onSuccess { email ->
             postStatus("Sesión conectada ($email)")
+            val ws = ensureLumaWorkspaceProvisioned(forceRefresh = true).getOrNull()
+            if (ws != null) {
+                syncSeriesAndConfigMetadata(ws)
+            }
             refreshAllEnabledSources()
         }.onFailure { err ->
             postStatus(err.message ?: "Token o enlace no válido")
@@ -148,7 +207,479 @@ class DriveRepository private constructor(private val appContext: Context) {
 
     suspend fun signOut() {
         authManager.signOut()
+        lastVerifiedWorkspaceSessionMs = 0L
+        _workspaceError.value = null
         postStatus("Sesión de Google Drive desconectada")
+    }
+
+    suspend fun clearLocalWorkspaceStateKeepFiles() = withContext(Dispatchers.IO) {
+        val ws = vault.getWorkspaceSnapshot()
+        val managedIds = setOf(ws.rootFolderId, ws.librosFolderId, ws.cuadernosFolderId).filter { it.isNotBlank() }
+        if (managedIds.isNotEmpty()) {
+            for (src in driveDao.getSourcesOnce()) {
+                if (src.folderId in managedIds) {
+                    driveDao.deleteFilesForSource(src.id)
+                    driveDao.deleteSourceById(src.id)
+                }
+            }
+        }
+        vault.clearWorkspaceMetadata()
+        lastVerifiedWorkspaceSessionMs = 0L
+        _workspaceError.value = null
+    }
+
+    // ─── Automatic LUMA/ Workspace Provisioning & Metadata Sync ───────────────
+
+    /**
+     * Automatically provisions or reuses the unified `LUMA/` structure in the user's Google Drive root:
+     * ```
+     * LUMA/
+     * ├── Libros/
+     * ├── Cuadernos/
+     * ├── series.json
+     * └── config.json
+     * ```
+     * Never duplicates existing `LUMA` / `Luma` folders and marks any prior user-added sources as read-only
+     * without ever deleting them.
+     */
+    suspend fun ensureLumaWorkspaceProvisioned(forceRefresh: Boolean = false): Result<LumaDriveWorkspaceState> =
+        withContext(Dispatchers.IO) {
+            workspaceMutex.withLock {
+                val auth = vault.authSnapshot.value
+                if (!auth.isSignedIn) {
+                    return@withContext Result.failure(
+                        DriveApiException(401, "Inicia sesión con Google para configurar LUMA en tu Drive.", isAuthError = true)
+                    )
+                }
+                val currentEmail = auth.accountEmail.trim()
+                val cached = vault.getWorkspaceSnapshot()
+                val sameAccount = cached.ownerEmail.isBlank() ||
+                    currentEmail.isBlank() ||
+                    cached.ownerEmail.equals(currentEmail, ignoreCase = true)
+
+                if (!_isOnline.value) {
+                    return@withContext if (cached.isProvisioned && sameAccount) {
+                        ensureManagedWorkspaceSources(cached.librosFolderId, cached.cuadernosFolderId, cached.rootFolderId)
+                        Result.success(vault.getWorkspaceSnapshot())
+                    } else {
+                        Result.failure(
+                            DriveApiException(0, "Sin conexión para inicializar LUMA en tu Drive.", isOffline = true)
+                        )
+                    }
+                }
+
+                _isProvisioningWorkspace.value = true
+                _workspaceError.value = null
+                try {
+                    if (!sameAccount && cached.isProvisioned) {
+                        clearManagedSourcesForAccountSwitch(cached)
+                        vault.clearWorkspaceMetadata()
+                        lastVerifiedWorkspaceSessionMs = 0L
+                    }
+
+                    val latestCached = vault.getWorkspaceSnapshot()
+                    val recentlyVerified = !forceRefresh &&
+                        latestCached.isProvisioned &&
+                        (System.currentTimeMillis() - lastVerifiedWorkspaceSessionMs) < 120_000L
+
+                    val existingStructureValid = when {
+                        recentlyVerified -> true
+                        !forceRefresh && latestCached.isProvisioned -> {
+                            apiClient.itemExistsAndNotTrashed(latestCached.rootFolderId) &&
+                                apiClient.itemExistsAndNotTrashed(latestCached.librosFolderId) &&
+                                apiClient.itemExistsAndNotTrashed(latestCached.cuadernosFolderId) &&
+                                apiClient.itemExistsAndNotTrashed(latestCached.seriesFileId) &&
+                                apiClient.itemExistsAndNotTrashed(latestCached.configFileId)
+                        }
+                        else -> false
+                    }
+
+                    val finalState = if (existingStructureValid) {
+                        lastVerifiedWorkspaceSessionMs = System.currentTimeMillis()
+                        ensureManagedWorkspaceSources(
+                            librosFolderId = latestCached.librosFolderId,
+                            cuadernosFolderId = latestCached.cuadernosFolderId,
+                            rootFolderId = latestCached.rootFolderId
+                        )
+                        vault.getWorkspaceSnapshot()
+                    } else {
+                        val rootFolder = apiClient.ensureFolder(
+                            name = CloudPublicConfig.LUMA_ROOT_FOLDER_NAME,
+                            parentId = "root",
+                            lumaRole = ROLE_ROOT
+                        )
+                        val librosFolder = apiClient.ensureFolder(
+                            name = CloudPublicConfig.LUMA_BOOKS_SUBFOLDER,
+                            parentId = rootFolder.folderId,
+                            lumaRole = ROLE_LIBROS
+                        )
+                        val cuadernosFolder = apiClient.ensureFolder(
+                            name = CloudPublicConfig.LUMA_NOTEBOOKS_SUBFOLDER,
+                            parentId = rootFolder.folderId,
+                            lumaRole = ROLE_CUADERNOS
+                        )
+
+                        val existingSeries = apiClient.findItemInParent(
+                            parentId = rootFolder.folderId,
+                            name = CloudPublicConfig.LUMA_SERIES_FILE_NAME,
+                            mimeType = "application/json",
+                            lumaRole = ROLE_SERIES
+                        )
+                        val seriesFile = if (existingSeries != null) {
+                            runCatching {
+                                apiClient.patchAppProperties(
+                                    existingSeries.id,
+                                    mapOf("lumaApp" to "luma", "lumaRole" to ROLE_SERIES)
+                                )
+                            }
+                            existingSeries
+                        } else {
+                            apiClient.upsertJsonFile(
+                                name = CloudPublicConfig.LUMA_SERIES_FILE_NAME,
+                                parentId = rootFolder.folderId,
+                                lumaRole = ROLE_SERIES,
+                                jsonContent = encodeCurrentSeriesJson()
+                            )
+                        }
+
+                        val existingConfig = apiClient.findItemInParent(
+                            parentId = rootFolder.folderId,
+                            name = CloudPublicConfig.LUMA_CONFIG_FILE_NAME,
+                            mimeType = "application/json",
+                            lumaRole = ROLE_CONFIG
+                        )
+                        val configFile = if (existingConfig != null) {
+                            runCatching {
+                                apiClient.patchAppProperties(
+                                    existingConfig.id,
+                                    mapOf("lumaApp" to "luma", "lumaRole" to ROLE_CONFIG)
+                                )
+                            }
+                            existingConfig
+                        } else {
+                            val now = System.currentTimeMillis()
+                            val prefs = PreferencesRepository.getInstance(appContext).awaitInitialPreferences()
+                            val json = encodeConfigJson(prefs, vault.getSyncMode(), updatedAtMs = now)
+                            val created = apiClient.upsertJsonFile(
+                                name = CloudPublicConfig.LUMA_CONFIG_FILE_NAME,
+                                parentId = rootFolder.folderId,
+                                lumaRole = ROLE_CONFIG,
+                                jsonContent = json
+                            )
+                            vault.setConfigUpdatedAtMs(now)
+                            vault.setLastSyncedConfigHash(computeConfigPayloadHash(prefs, vault.getSyncMode()))
+                            created
+                        }
+
+                        vault.saveWorkspaceIds(
+                            rootFolderId = rootFolder.folderId,
+                            librosFolderId = librosFolder.folderId,
+                            cuadernosFolderId = cuadernosFolder.folderId,
+                            seriesFileId = seriesFile.id,
+                            configFileId = configFile.id,
+                            ownerEmail = currentEmail
+                        )
+                        ensureManagedWorkspaceSources(
+                            librosFolderId = librosFolder.folderId,
+                            cuadernosFolderId = cuadernosFolder.folderId,
+                            rootFolderId = rootFolder.folderId
+                        )
+                        lastVerifiedWorkspaceSessionMs = System.currentTimeMillis()
+                        vault.getWorkspaceSnapshot()
+                    }
+                    Result.success(finalState)
+                } catch (e: DriveApiException) {
+                    _workspaceError.value = e.userMessage
+                    postStatus(e.userMessage)
+                    Result.failure(e)
+                } catch (t: Throwable) {
+                    val msg = t.localizedMessage ?: "No se pudo configurar LUMA en tu Google Drive."
+                    _workspaceError.value = msg
+                    postStatus(msg)
+                    Result.failure(t)
+                } finally {
+                    _isProvisioningWorkspace.value = false
+                }
+            }
+        }
+
+    private suspend fun clearManagedSourcesForAccountSwitch(oldWs: LumaDriveWorkspaceState) {
+        val oldIds = setOf(oldWs.rootFolderId, oldWs.librosFolderId, oldWs.cuadernosFolderId).filter { it.isNotBlank() }
+        if (oldIds.isEmpty()) return
+        for (src in driveDao.getSourcesOnce()) {
+            if (src.folderId in oldIds) {
+                driveDao.deleteFilesForSource(src.id)
+                driveDao.deleteSourceById(src.id)
+            }
+        }
+    }
+
+    private suspend fun ensureManagedWorkspaceSources(
+        librosFolderId: String,
+        cuadernosFolderId: String,
+        rootFolderId: String
+    ) {
+        val currentSources = driveDao.getSourcesOnce()
+        val managedIds = setOf(librosFolderId, cuadernosFolderId, rootFolderId).filter { it.isNotBlank() }
+
+        // Preserve any prior user-added sources as read-only (never delete them automatically)
+        val legacyReadOnlyIds = currentSources
+            .map { it.folderId }
+            .filter { it.isNotBlank() && it !in managedIds }
+            .toSet()
+        vault.setFoldersReadOnly(legacyReadOnlyIds)
+
+        driveDao.clearDefaultSourceFlags()
+
+        val existingLibros = currentSources.firstOrNull { it.folderId == librosFolderId }
+        val librosSource = DriveSourceEntity(
+            id = existingLibros?.id ?: 0L,
+            name = WORKSPACE_BOOKS_SOURCE_NAME,
+            folderId = librosFolderId,
+            folderLink = "https://drive.google.com/drive/folders/$librosFolderId",
+            accentColorHex = 0xFF2563EBL,
+            enabled = true,
+            isDefaultSaveTarget = true,
+            lastSyncedAt = existingLibros?.lastSyncedAt ?: 0L,
+            createdAt = existingLibros?.createdAt ?: System.currentTimeMillis()
+        )
+        driveDao.upsertSource(librosSource)
+
+        val existingCuadernos = currentSources.firstOrNull { it.folderId == cuadernosFolderId }
+        val cuadernosSource = DriveSourceEntity(
+            id = existingCuadernos?.id ?: 0L,
+            name = WORKSPACE_NOTEBOOKS_SOURCE_NAME,
+            folderId = cuadernosFolderId,
+            folderLink = "https://drive.google.com/drive/folders/$cuadernosFolderId",
+            accentColorHex = 0xFF7C3AEDL,
+            enabled = true,
+            isDefaultSaveTarget = false,
+            lastSyncedAt = existingCuadernos?.lastSyncedAt ?: 0L,
+            createdAt = existingCuadernos?.createdAt ?: System.currentTimeMillis()
+        )
+        driveDao.upsertSource(cuadernosSource)
+    }
+
+    /**
+     * Synchronizes `LUMA/series.json` and `LUMA/config.json` across devices without leaking secrets
+     * and without dropping existing local series or books.
+     */
+    suspend fun syncSeriesAndConfigMetadata(ws: LumaDriveWorkspaceState) = withContext(Dispatchers.IO) {
+        if (!_isOnline.value || !ws.isProvisioned) return@withContext
+        runCatching { syncSeriesJsonInternal(ws) }
+        runCatching { syncConfigJsonInternal(ws) }
+    }
+
+    private suspend fun syncSeriesJsonInternal(ws: LumaDriveWorkspaceState) {
+        val raw = runCatching { apiClient.readSmallTextFile(ws.seriesFileId) }.getOrNull().orEmpty()
+        val remotePlaylists = decodeSeriesJson(raw)
+        val folioDao = db.folioDao()
+
+        val localDocs = folioDao.observeLibraryDocuments().first()
+        var localPlaylists = folioDao.observeAllPlaylists().first()
+        var localRefs = folioDao.observeAllPlaylistRefs().first()
+
+        // 1. Merge remote playlists -> local Room DB
+        val playlistByNameLower = localPlaylists.associateBy { it.name.trim().lowercase() }.toMutableMap()
+        val docByTitleFormat = localDocs.associateBy {
+            normalizeBookKey(it.title, it.format)
+        }
+        val docByTitleOnly = localDocs.groupBy { it.title.trim().lowercase() }
+
+        for (rp in remotePlaylists) {
+            val key = rp.name.trim().lowercase()
+            if (key.isBlank()) continue
+            var targetPl = playlistByNameLower[key]
+            if (targetPl == null) {
+                val insertedId = folioDao.insertPlaylist(
+                    PlaylistEntity(
+                        name = rp.name.trim(),
+                        description = rp.description,
+                        accentColorHex = rp.accentColorHex,
+                        createdAt = rp.createdAt
+                    )
+                )
+                targetPl = PlaylistEntity(
+                    id = insertedId,
+                    name = rp.name.trim(),
+                    description = rp.description,
+                    accentColorHex = rp.accentColorHex,
+                    createdAt = rp.createdAt
+                )
+                playlistByNameLower[key] = targetPl
+            }
+
+            val existingMemberIds = localRefs
+                .filter { it.playlistId == targetPl.id }
+                .map { it.documentId }
+                .toSet()
+
+            for (member in rp.members) {
+                val matchedDoc = docByTitleFormat[normalizeBookKey(member.title, member.format)]
+                    ?: docByTitleOnly[member.title.trim().lowercase()]?.firstOrNull()
+                if (matchedDoc != null && matchedDoc.id !in existingMemberIds) {
+                    folioDao.addDocumentToPlaylist(
+                        PlaylistDocumentCrossRef(
+                            playlistId = targetPl.id,
+                            documentId = matchedDoc.id
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Re-read merged local playlists & upload if local has playlists or members absent remotely
+        localPlaylists = folioDao.observeAllPlaylists().first()
+        localRefs = folioDao.observeAllPlaylistRefs().first()
+        val mergedJson = encodeSeriesSnapshot(localPlaylists, localRefs, localDocs, remotePlaylists)
+        val remoteNormalized = encodeSeriesSnapshotFromModels(remotePlaylists)
+        if (mergedJson.optJSONArray("playlists")?.toString() != remoteNormalized.optJSONArray("playlists")?.toString()) {
+            apiClient.upsertJsonFile(
+                name = CloudPublicConfig.LUMA_SERIES_FILE_NAME,
+                parentId = ws.rootFolderId,
+                lumaRole = ROLE_SERIES,
+                jsonContent = mergedJson.toString(2),
+                existingFileId = ws.seriesFileId
+            )
+        }
+    }
+
+    private suspend fun syncConfigJsonInternal(ws: LumaDriveWorkspaceState) {
+        val prefsRepo = PreferencesRepository.getInstance(appContext)
+        val localPrefs = prefsRepo.awaitInitialPreferences()
+        val localSyncMode = vault.getSyncMode()
+        val localHash = computeConfigPayloadHash(localPrefs, localSyncMode)
+
+        val rawRemote = runCatching { apiClient.readSmallTextFile(ws.configFileId) }.getOrNull().orEmpty()
+        val remoteParsed = runCatching { if (rawRemote.isBlank()) null else JSONObject(rawRemote) }.getOrNull()
+        val remoteUpdatedAt = remoteParsed?.optLong("updatedAtMs", 0L) ?: 0L
+        val lastSyncedTs = vault.getConfigUpdatedAtMs()
+        val lastSyncedHash = vault.getLastSyncedConfigHash()
+
+        if (remoteParsed != null) {
+            val (appliedPrefs, appliedSyncMode) = decodeConfigIntoPreferences(remoteParsed, localPrefs, localSyncMode)
+            val remoteHash = computeConfigPayloadHash(appliedPrefs, appliedSyncMode)
+            if (remoteHash == localHash) {
+                if (remoteUpdatedAt > 0L) vault.setConfigUpdatedAtMs(remoteUpdatedAt)
+                vault.setLastSyncedConfigHash(localHash)
+                return
+            }
+            val localUnchangedSinceLastSync = lastSyncedHash.isBlank() || localHash == lastSyncedHash
+            val shouldPullRemote = lastSyncedTs == 0L || (remoteUpdatedAt > lastSyncedTs && localUnchangedSinceLastSync)
+            if (shouldPullRemote) {
+                prefsRepo.updatePreferences { cur ->
+                    decodeConfigIntoPreferences(remoteParsed, cur, vault.getSyncMode()).first
+                }
+                if (appliedSyncMode != localSyncMode) {
+                    vault.saveSyncMode(appliedSyncMode)
+                }
+                val resolvedTs = remoteUpdatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+                vault.setConfigUpdatedAtMs(resolvedTs)
+                vault.setLastSyncedConfigHash(remoteHash)
+                return
+            }
+        }
+
+        // Push local config to LUMA/config.json
+        val now = System.currentTimeMillis()
+        val json = encodeConfigJson(localPrefs, localSyncMode, updatedAtMs = now)
+        apiClient.upsertJsonFile(
+            name = CloudPublicConfig.LUMA_CONFIG_FILE_NAME,
+            parentId = ws.rootFolderId,
+            lumaRole = ROLE_CONFIG,
+            jsonContent = json,
+            existingFileId = ws.configFileId
+        )
+        vault.setConfigUpdatedAtMs(now)
+        vault.setLastSyncedConfigHash(localHash)
+    }
+
+    private suspend fun encodeCurrentSeriesJson(): String {
+        val folioDao = db.folioDao()
+        val docs = folioDao.observeLibraryDocuments().first()
+        val playlists = folioDao.observeAllPlaylists().first()
+        val refs = folioDao.observeAllPlaylistRefs().first()
+        return encodeSeriesSnapshot(playlists, refs, docs, emptyList()).toString(2)
+    }
+
+    /**
+     * Migrates files from a read-only legacy folder source into `LUMA/Libros` or `LUMA/Cuadernos`.
+     * Set [moveFiles] to true to move (zero duplicates), or false to copy while leaving originals intact.
+     * Set [unlinkSourceAfter] to true to remove the legacy folder from Luma's local list (never deletes Drive files).
+     */
+    suspend fun migrateLegacySourceToLumaWorkspace(
+        legacySource: DriveSourceEntity,
+        moveFiles: Boolean,
+        unlinkSourceAfter: Boolean = false
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val ws = ensureLumaWorkspaceProvisioned().getOrElse { return@withContext Result.failure(it) }
+        val booksSource = driveDao.getSourceByFolderId(ws.librosFolderId)
+            ?: return@withContext Result.failure(DriveApiException(500, "No se encontró LUMA/Libros."))
+        val notebooksSource = driveDao.getSourceByFolderId(ws.cuadernosFolderId)
+            ?: return@withContext Result.failure(DriveApiException(500, "No se encontró LUMA/Cuadernos."))
+
+        if (!_isOnline.value) {
+            return@withContext Result.failure(DriveApiException(0, "Se requiere internet para migrar archivos a LUMA.", isOffline = true))
+        }
+
+        var files = driveDao.getFolderFilesOnce(legacySource.id, legacySource.folderId).filter { !it.isFolder }
+        if (files.isEmpty()) {
+            refreshFolder(legacySource.id, legacySource.folderId, loadMore = false)
+            files = driveDao.getFolderFilesOnce(legacySource.id, legacySource.folderId).filter { !it.isFolder }
+        }
+
+        var migratedCount = 0
+        try {
+            for (file in files) {
+                val targetSource = if (file.kind == DriveFileKind.LUMA_NOTEBOOK) notebooksSource else booksSource
+                if (moveFiles) {
+                    val moved = apiClient.moveFile(file.driveFileId, targetSource.folderId, file.parentFolderId)
+                    driveDao.upsertFile(
+                        file.copy(
+                            sourceId = targetSource.id,
+                            parentFolderId = targetSource.folderId,
+                            name = moved.name,
+                            modifiedTimeMs = moved.modifiedTimeMs.takeIf { it > 0L } ?: file.modifiedTimeMs
+                        )
+                    )
+                } else {
+                    val copied = apiClient.copyFileToFolder(file.driveFileId, targetSource.folderId)
+                    driveDao.upsertFile(
+                        DriveFileEntity(
+                            driveFileId = copied.id,
+                            sourceId = targetSource.id,
+                            parentFolderId = targetSource.folderId,
+                            name = copied.name,
+                            mimeType = copied.mimeType,
+                            sizeBytes = copied.sizeBytes.takeIf { it > 0L } ?: file.sizeBytes,
+                            modifiedTimeMs = copied.modifiedTimeMs,
+                            md5Checksum = copied.md5Checksum,
+                            thumbnailLink = copied.thumbnailLink,
+                            syncStatus = DriveFileSyncStatus.CLOUD_ONLY.name
+                        )
+                    )
+                }
+                migratedCount++
+            }
+            refreshFolder(booksSource.id, booksSource.folderId, loadMore = false)
+            refreshFolder(notebooksSource.id, notebooksSource.folderId, loadMore = false)
+            if (unlinkSourceAfter) {
+                deleteSource(legacySource.id)
+                vault.removeReadOnlyFolderId(legacySource.folderId)
+            } else {
+                refreshFolder(legacySource.id, legacySource.folderId, loadMore = false)
+            }
+            val verb = if (moveFiles) "movidos" else "copiados"
+            postStatus("$migratedCount archivo(s) $verb a LUMA/")
+            Result.success(migratedCount)
+        } catch (e: DriveApiException) {
+            postStatus(e.userMessage)
+            Result.failure(e)
+        } catch (t: Throwable) {
+            val msg = t.localizedMessage ?: "No se pudieron migrar los archivos a LUMA."
+            postStatus(msg)
+            Result.failure(t)
+        }
     }
 
     // ─── Multiple Sources CRUD ────────────────────────────────────────────────
@@ -221,18 +752,42 @@ class DriveRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun deleteSource(sourceId: Long) = withContext(Dispatchers.IO) {
+        val existing = driveDao.getSourceById(sourceId)
         driveDao.deleteFilesForSource(sourceId)
         driveDao.deleteSourceById(sourceId)
+        if (existing != null) {
+            vault.removeReadOnlyFolderId(existing.folderId)
+        }
         val remaining = driveDao.getSourcesOnce()
+        val ws = vault.getWorkspaceSnapshot()
         if (remaining.isNotEmpty() && remaining.none { it.isDefaultSaveTarget }) {
-            driveDao.setDefaultSourceFlag(remaining.first().id)
+            val writable = remaining.firstOrNull { !ws.isReadOnlySource(it.folderId) }
+            if (writable != null) {
+                driveDao.setDefaultSourceFlag(writable.id)
+            }
         }
         postStatus("Fuente desconectada (tus archivos en Drive siguen intactos)")
     }
 
-    suspend fun getDefaultSource(): DriveSourceEntity? = withContext(Dispatchers.IO) {
+    suspend fun getDefaultSource(): DriveSourceEntity? = getPreferredBooksSource()
+
+    suspend fun getPreferredBooksSource(): DriveSourceEntity? = withContext(Dispatchers.IO) {
+        val ws = vault.getWorkspaceSnapshot()
         val all = driveDao.getSourcesOnce()
-        all.firstOrNull { it.isDefaultSaveTarget && it.enabled } ?: all.firstOrNull { it.enabled }
+        if (ws.librosFolderId.isNotBlank()) {
+            all.firstOrNull { it.folderId == ws.librosFolderId && it.enabled }?.let { return@withContext it }
+        }
+        all.firstOrNull { it.isDefaultSaveTarget && it.enabled && !ws.isReadOnlySource(it.folderId) }
+            ?: all.firstOrNull { it.enabled && !ws.isReadOnlySource(it.folderId) }
+    }
+
+    suspend fun getPreferredNotebooksSource(): DriveSourceEntity? = withContext(Dispatchers.IO) {
+        val ws = vault.getWorkspaceSnapshot()
+        val all = driveDao.getSourcesOnce()
+        if (ws.cuadernosFolderId.isNotBlank()) {
+            all.firstOrNull { it.folderId == ws.cuadernosFolderId && it.enabled }?.let { return@withContext it }
+        }
+        all.firstOrNull { it.enabled && !ws.isReadOnlySource(it.folderId) }
     }
 
     // ─── Folder Browsing, Pagination & Lazy Thumbnails ────────────────────────
@@ -330,6 +885,8 @@ class DriveRepository private constructor(private val appContext: Context) {
                 val keepIds = mapped.map { it.driveFileId }
                 if (keepIds.isNotEmpty()) {
                     driveDao.pruneMissingFolderFiles(sourceId, folderId, keepIds)
+                } else {
+                    driveDao.clearFolderFiles(sourceId, folderId)
                 }
             }
             driveDao.updateSourceLastSynced(sourceId, System.currentTimeMillis())
@@ -631,10 +1188,21 @@ class DriveRepository private constructor(private val appContext: Context) {
         if (!localFile.exists()) {
             return@withContext Result.failure(DriveApiException(404, "El archivo del libro ya no existe en el dispositivo."))
         }
-        val source = targetSourceId?.let { driveDao.getSourceById(it) } ?: getDefaultSource()
-            ?: return@withContext Result.failure(
-                DriveApiException(400, "Agrega primero una carpeta de Google Drive en Ajustes → Fuentes.")
+        var source = targetSourceId?.let { driveDao.getSourceById(it) } ?: getPreferredBooksSource()
+        if (source == null && vault.authSnapshot.value.isSignedIn) {
+            ensureLumaWorkspaceProvisioned()
+            source = getPreferredBooksSource()
+        }
+        if (source == null) {
+            return@withContext Result.failure(
+                DriveApiException(400, "Conecta tu Google Drive para guardar en LUMA/Libros.")
             )
+        }
+        if (vault.getWorkspaceSnapshot().isReadOnlySource(source.folderId)) {
+            return@withContext Result.failure(
+                DriveApiException(403, "Esta carpeta adicional es de solo lectura. Guarda tus libros en LUMA/Libros.")
+            )
+        }
         val folderId = targetFolderId?.takeIf { it.isNotBlank() } ?: source.folderId
         val linked = driveDao.getFileByLinkedDocumentId(documentId)
         val ext = doc.format.lowercase()
@@ -679,10 +1247,21 @@ class DriveRepository private constructor(private val appContext: Context) {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val nb = notebookRepository.getNotebook(notebookId)
             ?: return@withContext Result.failure(DriveApiException(404, "Cuaderno local no encontrado."))
-        val source = targetSourceId?.let { driveDao.getSourceById(it) } ?: getDefaultSource()
-            ?: return@withContext Result.failure(
-                DriveApiException(400, "Agrega primero una carpeta de Google Drive en Ajustes → Fuentes.")
+        var source = targetSourceId?.let { driveDao.getSourceById(it) } ?: getPreferredNotebooksSource()
+        if (source == null && vault.authSnapshot.value.isSignedIn) {
+            ensureLumaWorkspaceProvisioned()
+            source = getPreferredNotebooksSource()
+        }
+        if (source == null) {
+            return@withContext Result.failure(
+                DriveApiException(400, "Conecta tu Google Drive para guardar en LUMA/Cuadernos.")
             )
+        }
+        if (vault.getWorkspaceSnapshot().isReadOnlySource(source.folderId)) {
+            return@withContext Result.failure(
+                DriveApiException(403, "Esta carpeta adicional es de solo lectura. Guarda tus cuadernos en LUMA/Cuadernos.")
+            )
+        }
         val folderId = targetFolderId?.takeIf { it.isNotBlank() } ?: source.folderId
         val linked = driveDao.getFileByLinkedNotebookId(notebookId)
 
@@ -944,6 +1523,11 @@ class DriveRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun moveRemoteFile(file: DriveFileEntity, destinationSource: DriveSourceEntity): Result<Unit> = withContext(Dispatchers.IO) {
+        if (vault.getWorkspaceSnapshot().isReadOnlySource(destinationSource.folderId)) {
+            val err = DriveApiException(403, "Las carpetas adicionales son de solo lectura. Mueve archivos hacia LUMA/.")
+            postStatus(err.userMessage)
+            return@withContext Result.failure(err)
+        }
         if (!_isOnline.value) {
             enqueuePendingTask(
                 DriveSyncTaskEntity(
@@ -1009,13 +1593,21 @@ class DriveRepository private constructor(private val appContext: Context) {
      * Drains all pending offline tasks and refreshes enabled Drive folders.
      */
     suspend fun syncAllNow() = withContext(Dispatchers.IO) {
+        if (!vault.authSnapshot.value.isSignedIn) {
+            postStatus("Inicia sesión con Google para sincronizar con LUMA/.")
+            return@withContext
+        }
         if (!_isOnline.value) {
             postStatus("Sin conexión a internet. Tus cambios siguen seguros en la cola local.")
             return@withContext
         }
         _isSyncing.value = true
         try {
+            val ws = ensureLumaWorkspaceProvisioned(forceRefresh = false).getOrNull()
             processSyncQueue()
+            if (ws != null) {
+                syncSeriesAndConfigMetadata(ws)
+            }
             refreshAllEnabledSources()
         } finally {
             _isSyncing.value = false
@@ -1107,6 +1699,12 @@ class DriveRepository private constructor(private val appContext: Context) {
         }
     }
 
+    @VisibleForTesting
+    internal fun setNetworkStateForTest(online: Boolean, wifi: Boolean = online) {
+        _isOnline.value = online
+        _isOnWifi.value = wifi
+    }
+
     private fun checkOnlineNow(): Boolean {
         return runCatching {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -1146,7 +1744,25 @@ class DriveRepository private constructor(private val appContext: Context) {
         else -> "application/octet-stream"
     }
 
+    internal data class SeriesMemberDto(val title: String, val format: String)
+
+    internal data class SeriesPlaylistDto(
+        val name: String,
+        val description: String,
+        val accentColorHex: Long,
+        val createdAt: Long,
+        val members: List<SeriesMemberDto>
+    )
+
     companion object {
+        private const val ROLE_ROOT = "luma_root"
+        private const val ROLE_LIBROS = "luma_libros"
+        private const val ROLE_CUADERNOS = "luma_cuadernos"
+        private const val ROLE_SERIES = "luma_series"
+        private const val ROLE_CONFIG = "luma_config"
+        private const val WORKSPACE_BOOKS_SOURCE_NAME = "LUMA · Libros"
+        private const val WORKSPACE_NOTEBOOKS_SOURCE_NAME = "LUMA · Cuadernos"
+
         @Volatile
         private var INSTANCE: DriveRepository? = null
 
@@ -1154,6 +1770,228 @@ class DriveRepository private constructor(private val appContext: Context) {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: DriveRepository(context.applicationContext).also { INSTANCE = it }
             }
+        }
+
+        @VisibleForTesting
+        internal fun createForTesting(context: Context, httpClient: OkHttpClient): DriveRepository {
+            return DriveRepository(context.applicationContext, httpClient)
+        }
+
+        internal fun normalizeBookKey(title: String, format: String): String {
+            return "${title.trim().lowercase()}::${format.trim().uppercase()}"
+        }
+
+        internal fun decodeSeriesJson(raw: String): List<SeriesPlaylistDto> {
+            if (raw.isBlank()) return emptyList()
+            return runCatching {
+                val root = JSONObject(raw)
+                val arr = root.optJSONArray("playlists") ?: return@runCatching emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val name = obj.optString("name").trim()
+                        if (name.isBlank()) continue
+                        val membersArr = obj.optJSONArray("members")
+                        val members = buildList {
+                            if (membersArr != null) {
+                                for (m in 0 until membersArr.length()) {
+                                    val mo = membersArr.optJSONObject(m) ?: continue
+                                    val t = mo.optString("title").trim()
+                                    val f = mo.optString("format").trim().uppercase()
+                                    if (t.isNotBlank()) add(SeriesMemberDto(t, f))
+                                }
+                            }
+                        }
+                        add(
+                            SeriesPlaylistDto(
+                                name = name,
+                                description = obj.optString("description", ""),
+                                accentColorHex = obj.optLong("accentColorHex", 0xFF2B64F5L),
+                                createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+                                members = members
+                            )
+                        )
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        internal fun encodeSeriesSnapshot(
+            localPlaylists: List<PlaylistEntity>,
+            localRefs: List<PlaylistDocumentCrossRef>,
+            localDocs: List<com.example.data.local.LibraryDocumentItem>,
+            remotePlaylists: List<SeriesPlaylistDto>
+        ): JSONObject {
+            val docsById = localDocs.associateBy { it.id }
+            val remoteByName = remotePlaylists.associateBy { it.name.trim().lowercase() }
+            val merged = LinkedHashMap<String, SeriesPlaylistDto>()
+
+            for (pl in localPlaylists.sortedBy { it.name.lowercase() }) {
+                val key = pl.name.trim().lowercase()
+                val localMembers = localRefs
+                    .filter { it.playlistId == pl.id }
+                    .mapNotNull { docsById[it.documentId] }
+                    .map { SeriesMemberDto(it.title.trim(), it.format.trim().uppercase()) }
+                val remoteMembers = remoteByName[key]?.members.orEmpty()
+                val combinedMembers = (localMembers + remoteMembers)
+                    .distinctBy { normalizeBookKey(it.title, it.format) }
+                    .sortedBy { normalizeBookKey(it.title, it.format) }
+                merged[key] = SeriesPlaylistDto(
+                    name = pl.name.trim(),
+                    description = pl.description,
+                    accentColorHex = pl.accentColorHex,
+                    createdAt = pl.createdAt,
+                    members = combinedMembers
+                )
+            }
+            for (rp in remotePlaylists.sortedBy { it.name.lowercase() }) {
+                val key = rp.name.trim().lowercase()
+                if (key !in merged) {
+                    merged[key] = rp.copy(
+                        members = rp.members
+                            .distinctBy { normalizeBookKey(it.title, it.format) }
+                            .sortedBy { normalizeBookKey(it.title, it.format) }
+                    )
+                }
+            }
+            return encodeSeriesSnapshotFromModels(merged.values.toList())
+        }
+
+        internal fun encodeSeriesSnapshotFromModels(playlists: List<SeriesPlaylistDto>): JSONObject {
+            val arr = JSONArray()
+            playlists.sortedBy { it.name.lowercase() }.forEach { pl ->
+                val membersArr = JSONArray()
+                pl.members.forEach { m ->
+                    membersArr.put(
+                        JSONObject()
+                            .put("title", m.title)
+                            .put("format", m.format)
+                    )
+                }
+                arr.put(
+                    JSONObject()
+                        .put("name", pl.name)
+                        .put("description", pl.description)
+                        .put("accentColorHex", pl.accentColorHex)
+                        .put("createdAt", pl.createdAt)
+                        .put("members", membersArr)
+                )
+            }
+            return JSONObject()
+                .put("schemaVersion", 1)
+                .put("updatedAtMs", System.currentTimeMillis())
+                .put("playlists", arr)
+        }
+
+        /**
+         * Encodes non-secret reader & sync preferences into `LUMA/config.json`.
+         * Strictly omits API keys, tokens, and device-only flags.
+         */
+        internal fun encodeConfigJson(
+            prefs: ReaderPreferences,
+            syncMode: DriveSyncMode,
+            updatedAtMs: Long
+        ): String {
+            return buildConfigPayloadObject(prefs, syncMode)
+                .put("schemaVersion", 1)
+                .put("updatedAtMs", updatedAtMs)
+                .toString(2)
+        }
+
+        internal fun computeConfigPayloadHash(
+            prefs: ReaderPreferences,
+            syncMode: DriveSyncMode
+        ): String {
+            val canonical = buildConfigPayloadObject(prefs, syncMode).toString()
+            val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun buildConfigPayloadObject(
+            prefs: ReaderPreferences,
+            syncMode: DriveSyncMode
+        ): JSONObject {
+            return JSONObject().apply {
+                put("syncMode", syncMode.name)
+                put("theme", prefs.theme.name)
+                put("useSystemFont", prefs.useSystemFont)
+                put("font", prefs.font.name)
+                put("fontSizeSp", prefs.fontSizeSp.toDouble())
+                put("lineHeightMultiplier", prefs.lineHeightMultiplier.toDouble())
+                put("horizontalMarginDp", prefs.horizontalMarginDp.toDouble())
+                put("textAlign", prefs.textAlign.name)
+                put("pageAnimation", prefs.pageAnimation.name)
+                put("menuStyle", prefs.menuStyle.name)
+                put("dockSide", prefs.dockSide.name)
+                put("dockYFraction", prefs.dockYFraction.toDouble())
+                put("dockScale", prefs.dockScale.toDouble())
+                put("showMinimalFooter", prefs.showMinimalFooter)
+                put("tapZonesEnabled", prefs.tapZonesEnabled)
+                put("pdfNightFilter", prefs.pdfNightFilter)
+                put("autoOcrPdf", prefs.autoOcrPdf)
+                put("warmFilterStrength", prefs.warmFilterStrength.toDouble())
+                put("nightModeEnabled", prefs.nightModeEnabled)
+                put("nightAutoSchedule", prefs.nightAutoSchedule)
+                put("nightStartHour", prefs.nightStartHour)
+                put("nightEndHour", prefs.nightEndHour)
+                put("preferredDayTheme", prefs.preferredDayTheme.name)
+                put("preferredNightTheme", prefs.preferredNightTheme.name)
+                put("nightTextDimming", prefs.nightTextDimming.toDouble())
+                put("autoHideReaderChromeEnabled", prefs.autoHideReaderChromeEnabled)
+                put("autoHideReaderChromeDelaySec", prefs.autoHideReaderChromeDelaySec)
+                put("autoHideFadeSpeedMs", prefs.autoHideFadeSpeedMs)
+                put("autoHideNotebookChromeEnabled", prefs.autoHideNotebookChromeEnabled)
+                put("autoHideNotebookChromeLandscapeOnly", prefs.autoHideNotebookChromeLandscapeOnly)
+                put("autoHideNotebookChromeDelaySec", prefs.autoHideNotebookChromeDelaySec)
+                put("autoHideNotebookFadeSpeedMs", prefs.autoHideNotebookFadeSpeedMs)
+            }
+        }
+
+        internal fun decodeConfigIntoPreferences(
+            json: JSONObject,
+            base: ReaderPreferences,
+            baseSyncMode: DriveSyncMode
+        ): Pair<ReaderPreferences, DriveSyncMode> {
+            fun <T : Enum<T>> parseEnum(key: String, values: Array<T>, fallback: T): T {
+                val raw = json.optString(key)
+                return values.firstOrNull { it.name == raw } ?: fallback
+            }
+
+            val updatedPrefs = base.copy(
+                theme = parseEnum("theme", ReadingTheme.entries.toTypedArray(), base.theme),
+                useSystemFont = json.optBoolean("useSystemFont", base.useSystemFont),
+                font = parseEnum("font", ReaderFont.entries.toTypedArray(), base.font),
+                fontSizeSp = json.optDouble("fontSizeSp", base.fontSizeSp.toDouble()).toFloat().coerceIn(14f, 28f),
+                lineHeightMultiplier = json.optDouble("lineHeightMultiplier", base.lineHeightMultiplier.toDouble()).toFloat().coerceIn(1.2f, 2.2f),
+                horizontalMarginDp = json.optDouble("horizontalMarginDp", base.horizontalMarginDp.toDouble()).toFloat().coerceIn(12f, 44f),
+                textAlign = parseEnum("textAlign", TextAlignOption.entries.toTypedArray(), base.textAlign),
+                pageAnimation = parseEnum("pageAnimation", PageAnimationMode.entries.toTypedArray(), base.pageAnimation),
+                menuStyle = parseEnum("menuStyle", ReaderMenuStyle.entries.toTypedArray(), base.menuStyle),
+                dockSide = parseEnum("dockSide", BookmarkDockSide.entries.toTypedArray(), base.dockSide),
+                dockYFraction = json.optDouble("dockYFraction", base.dockYFraction.toDouble()).toFloat().coerceIn(0.14f, 0.86f),
+                dockScale = json.optDouble("dockScale", base.dockScale.toDouble()).toFloat().coerceIn(0.85f, 1.35f),
+                showMinimalFooter = json.optBoolean("showMinimalFooter", base.showMinimalFooter),
+                tapZonesEnabled = json.optBoolean("tapZonesEnabled", base.tapZonesEnabled),
+                pdfNightFilter = json.optBoolean("pdfNightFilter", base.pdfNightFilter),
+                autoOcrPdf = json.optBoolean("autoOcrPdf", base.autoOcrPdf),
+                warmFilterStrength = json.optDouble("warmFilterStrength", base.warmFilterStrength.toDouble()).toFloat().coerceIn(0f, 0.45f),
+                nightModeEnabled = json.optBoolean("nightModeEnabled", base.nightModeEnabled),
+                nightAutoSchedule = json.optBoolean("nightAutoSchedule", base.nightAutoSchedule),
+                nightStartHour = json.optInt("nightStartHour", base.nightStartHour).coerceIn(0, 23),
+                nightEndHour = json.optInt("nightEndHour", base.nightEndHour).coerceIn(0, 23),
+                preferredDayTheme = parseEnum("preferredDayTheme", ReadingTheme.entries.toTypedArray(), base.preferredDayTheme),
+                preferredNightTheme = parseEnum("preferredNightTheme", ReadingTheme.entries.toTypedArray(), base.preferredNightTheme),
+                nightTextDimming = json.optDouble("nightTextDimming", base.nightTextDimming.toDouble()).toFloat().coerceIn(0f, 0.38f),
+                autoHideReaderChromeEnabled = json.optBoolean("autoHideReaderChromeEnabled", base.autoHideReaderChromeEnabled),
+                autoHideReaderChromeDelaySec = json.optInt("autoHideReaderChromeDelaySec", base.autoHideReaderChromeDelaySec).coerceIn(3, 60),
+                autoHideFadeSpeedMs = json.optInt("autoHideFadeSpeedMs", base.autoHideFadeSpeedMs).coerceIn(80, 600),
+                autoHideNotebookChromeEnabled = json.optBoolean("autoHideNotebookChromeEnabled", base.autoHideNotebookChromeEnabled),
+                autoHideNotebookChromeLandscapeOnly = json.optBoolean("autoHideNotebookChromeLandscapeOnly", base.autoHideNotebookChromeLandscapeOnly),
+                autoHideNotebookChromeDelaySec = json.optInt("autoHideNotebookChromeDelaySec", base.autoHideNotebookChromeDelaySec).coerceIn(3, 30),
+                autoHideNotebookFadeSpeedMs = json.optInt("autoHideNotebookFadeSpeedMs", base.autoHideNotebookFadeSpeedMs).coerceIn(80, 600)
+            )
+            val syncMode = parseEnum("syncMode", DriveSyncMode.entries.toTypedArray(), baseSyncMode)
+            return updatedPrefs to syncMode
         }
     }
 }

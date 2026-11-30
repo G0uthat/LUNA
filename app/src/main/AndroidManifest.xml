@@ -8,6 +8,23 @@
         android:name="android.permission.WRITE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- Android 11+ (API 30+) package visibility: permite detectar navegadores y Custom Tabs para Google OAuth -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="http" />
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -105,7 +122,16 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
 
-            <!-- OAuth 2.0 PKCE callback para integración BYOC con Google Drive del usuario -->
+            <!-- OAuth 2.0 PKCE callback para integración BYOC con Google Drive del usuario (RFC 8252: scheme:/oauth2redirect) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="com.lord67.luma"
+                    android:path="/oauth2redirect" />
+            </intent-filter>
+            <!-- Respaldo por si algún navegador envía authority (com.lord67.luma://oauth2redirect) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

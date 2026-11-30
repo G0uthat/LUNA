@@ -218,7 +218,11 @@ fun LibraryScreen(
     val driveConflict by driveRepo.activeConflict.collectAsStateWithLifecycle()
     val driveHasMoreByFolder by driveRepo.hasMoreByFolder.collectAsStateWithLifecycle()
 
+    val driveWorkspace by driveRepo.workspaceState.collectAsStateWithLifecycle()
     val enabledDriveSources = remember(driveSources) { driveSources.filter { it.enabled } }
+    val writableDriveSources = remember(enabledDriveSources, driveWorkspace) {
+        enabledDriveSources.filter { !driveWorkspace.isReadOnlySource(it.folderId) }
+    }
     var selectedDriveSourceId by remember { mutableStateOf<Long?>(null) }
     var driveBreadcrumbs by remember { mutableStateOf<List<DriveBreadcrumb>>(emptyList()) }
     var driveFilterKind by remember { mutableStateOf(DriveFilterKind.ALL) }
@@ -232,6 +236,14 @@ fun LibraryScreen(
     fun openSettingsAt(tab: Int) {
         settingsInitialTab = tab
         showSettingsSheet = true
+    }
+
+    var workspaceAutoRefreshed by remember { mutableStateOf(false) }
+    LaunchedEffect(cloudUiState.isSignedIn, driveWorkspace.isProvisioned) {
+        if (cloudUiState.isSignedIn && driveWorkspace.isProvisioned && !workspaceAutoRefreshed && allDriveFiles.isEmpty()) {
+            workspaceAutoRefreshed = true
+            driveRepo.refreshAllEnabledSources()
+        }
     }
 
     LaunchedEffect(activeTab, enabledDriveSources.size) {
@@ -473,6 +485,45 @@ fun LibraryScreen(
             val query = searchQuery
             if (query.isBlank()) notebooks
             else notebooks.filter { it.title.contains(query, ignoreCase = true) }
+        }
+    }
+    val cloudLibrosFiles by remember(allDriveFiles, driveWorkspace.librosFolderId, selectedFilter, searchQuery, openedSeriesId) {
+        derivedStateOf {
+            val librosId = driveWorkspace.librosFolderId
+            if (librosId.isBlank() || openedSeriesId != null) return@derivedStateOf emptyList()
+            val query = searchQuery.trim()
+            val filter = selectedFilter
+            allDriveFiles.filter { file ->
+                if (file.parentFolderId != librosId || file.isFolder || file.linkedDocumentId > 0L) return@filter false
+                val isBookKind = file.kind in setOf(
+                    DriveFileKind.PDF,
+                    DriveFileKind.EPUB,
+                    DriveFileKind.DOCX,
+                    DriveFileKind.PPTX,
+                    DriveFileKind.TXT,
+                    DriveFileKind.FB2
+                )
+                if (!isBookKind) return@filter false
+                val matchesFilter = when (filter) {
+                    "Todos" -> true
+                    "Otros" -> file.kind == DriveFileKind.TXT || file.kind == DriveFileKind.FB2
+                    else -> file.kind.label.equals(filter, ignoreCase = true)
+                }
+                val matchesQuery = query.isBlank() || file.name.contains(query, ignoreCase = true)
+                matchesFilter && matchesQuery
+            }
+        }
+    }
+    val cloudCuadernosFiles by remember(allDriveFiles, driveWorkspace.cuadernosFolderId, searchQuery) {
+        derivedStateOf {
+            val cuadernosId = driveWorkspace.cuadernosFolderId
+            if (cuadernosId.isBlank()) return@derivedStateOf emptyList()
+            val query = searchQuery.trim()
+            allDriveFiles.filter { file ->
+                if (file.parentFolderId != cuadernosId || file.isFolder || file.linkedNotebookId > 0L) return@filter false
+                if (file.kind != DriveFileKind.LUMA_NOTEBOOK) return@filter false
+                query.isBlank() || file.name.contains(query, ignoreCase = true)
+            }
         }
     }
     val activeDriveSource = remember(enabledDriveSources, selectedDriveSourceId) {
@@ -841,7 +892,7 @@ fun LibraryScreen(
                                     }
                                 )
                             } else if (activeTab == LibraryViewTab.NOTEBOOKS) {
-                                if (filteredNotebooks.isEmpty()) {
+                                if (filteredNotebooks.isEmpty() && cloudCuadernosFiles.isEmpty()) {
                                     item(key = "lib_notebooks_empty", span = { GridItemSpan(maxLineSpan) }, contentType = "empty_notebooks") {
                                         EmptyNotebooksCard(
                                             onCreateBlank = { showCreateNotebookDialog = true },
@@ -868,6 +919,18 @@ fun LibraryScreen(
                                                 onLongPress = { optionsNotebook = nb }
                                             )
                                         }
+                                    }
+                                    items(
+                                        items = cloudCuadernosFiles,
+                                        key = { "cloud_nb_${it.driveFileId}" },
+                                        contentType = { "drive_grid_tile" }
+                                    ) { driveNb ->
+                                        DriveFileGridTile(
+                                            file = driveNb,
+                                            driveRepo = driveRepo,
+                                            onTap = { handleTapDriveFile(driveNb) },
+                                            onLongPress = { optionsDriveFile = driveNb }
+                                        )
                                     }
                                 }
                             } else if (activeTab == LibraryViewTab.SERIES && activeSeries == null) {
@@ -917,7 +980,7 @@ fun LibraryScreen(
                                     }
                                 }
 
-                                if (filteredDocs.isEmpty()) {
+                                if (filteredDocs.isEmpty() && cloudLibrosFiles.isEmpty()) {
                                     item(key = "lib_books_empty", span = { GridItemSpan(maxLineSpan) }, contentType = "empty_books") {
                                         EmptyBooksCard(isInSeries = activeSeries != null)
                                     }
@@ -940,6 +1003,18 @@ fun LibraryScreen(
                                                 onLongPress = { optionsBook = doc }
                                             )
                                         }
+                                    }
+                                    items(
+                                        items = cloudLibrosFiles,
+                                        key = { "cloud_book_${it.driveFileId}" },
+                                        contentType = { "drive_grid_tile" }
+                                    ) { driveBook ->
+                                        DriveFileGridTile(
+                                            file = driveBook,
+                                            driveRepo = driveRepo,
+                                            onTap = { handleTapDriveFile(driveBook) },
+                                            onLongPress = { optionsDriveFile = driveBook }
+                                        )
                                     }
                                 }
                             }
@@ -1095,7 +1170,7 @@ fun LibraryScreen(
                             }
                         )
                     } else if (activeTab == LibraryViewTab.NOTEBOOKS) {
-                        if (filteredNotebooks.isEmpty()) {
+                        if (filteredNotebooks.isEmpty() && cloudCuadernosFiles.isEmpty()) {
                             item(key = "lib_notebooks_empty", span = { GridItemSpan(maxLineSpan) }, contentType = "empty_notebooks") {
                                 EmptyNotebooksCard(
                                     onCreateBlank = { showCreateNotebookDialog = true },
@@ -1122,6 +1197,18 @@ fun LibraryScreen(
                                         onLongPress = { optionsNotebook = nb }
                                     )
                                 }
+                            }
+                            items(
+                                items = cloudCuadernosFiles,
+                                key = { "cloud_nb_${it.driveFileId}" },
+                                contentType = { "drive_grid_tile" }
+                            ) { driveNb ->
+                                DriveFileGridTile(
+                                    file = driveNb,
+                                    driveRepo = driveRepo,
+                                    onTap = { handleTapDriveFile(driveNb) },
+                                    onLongPress = { optionsDriveFile = driveNb }
+                                )
                             }
                         }
                     } else if (activeTab == LibraryViewTab.SERIES && activeSeries == null) {
@@ -1171,7 +1258,7 @@ fun LibraryScreen(
                             }
                         }
 
-                        if (filteredDocs.isEmpty()) {
+                        if (filteredDocs.isEmpty() && cloudLibrosFiles.isEmpty()) {
                             item(key = "lib_books_empty", span = { GridItemSpan(maxLineSpan) }, contentType = "empty_books") {
                                 EmptyBooksCard(isInSeries = activeSeries != null)
                             }
@@ -1194,6 +1281,18 @@ fun LibraryScreen(
                                         onLongPress = { optionsBook = doc }
                                     )
                                 }
+                            }
+                            items(
+                                items = cloudLibrosFiles,
+                                key = { "cloud_book_${it.driveFileId}" },
+                                contentType = { "drive_grid_tile" }
+                            ) { driveBook ->
+                                DriveFileGridTile(
+                                    file = driveBook,
+                                    driveRepo = driveRepo,
+                                    onTap = { handleTapDriveFile(driveBook) },
+                                    onLongPress = { optionsDriveFile = driveBook }
+                                )
                             }
                         }
                     }
@@ -1270,14 +1369,12 @@ fun LibraryScreen(
             },
             onSyncToDrive = {
                 optionsBook = null
-                when {
-                    enabledDriveSources.isEmpty() -> openSettingsAt(SETTINGS_TAB_DRIVE_SOURCES)
-                    enabledDriveSources.size == 1 -> {
-                        coroutineScope.launch {
-                            driveRepo.syncDocumentToDrive(doc.id, enabledDriveSources.first().id)
-                        }
+                if (!cloudUiState.isSignedIn && writableDriveSources.isEmpty()) {
+                    openSettingsAt(SETTINGS_TAB_DRIVE_SOURCES)
+                } else {
+                    coroutineScope.launch {
+                        driveRepo.syncDocumentToDrive(doc.id)
                     }
-                    else -> pendingUploadDocumentId = doc.id
                 }
             },
             onDelete = {
@@ -1408,11 +1505,9 @@ fun LibraryScreen(
                         pageHeightPx = heightPx,
                         backgroundColor = bgColor
                     )
-                    if (enabledDriveSources.isNotEmpty() && driveRepo.vault.getSyncMode() != DriveSyncMode.MANUAL) {
-                        val defaultTarget = enabledDriveSources.firstOrNull { it.isDefaultSaveTarget }
-                            ?: enabledDriveSources.first()
+                    if ((cloudUiState.isSignedIn || writableDriveSources.isNotEmpty()) && driveRepo.vault.getSyncMode() != DriveSyncMode.MANUAL) {
                         coroutineScope.launch {
-                            driveRepo.syncNotebookToDrive(newId, defaultTarget.id)
+                            driveRepo.syncNotebookToDrive(newId)
                         }
                     }
                     onOpenNotebook(newId)
@@ -1433,14 +1528,12 @@ fun LibraryScreen(
                 }
             },
             onSyncToDrive = {
-                when {
-                    enabledDriveSources.isEmpty() -> openSettingsAt(SETTINGS_TAB_DRIVE_SOURCES)
-                    enabledDriveSources.size == 1 -> {
-                        coroutineScope.launch {
-                            driveRepo.syncNotebookToDrive(nb.id, enabledDriveSources.first().id)
-                        }
+                if (!cloudUiState.isSignedIn && writableDriveSources.isEmpty()) {
+                    openSettingsAt(SETTINGS_TAB_DRIVE_SOURCES)
+                } else {
+                    coroutineScope.launch {
+                        driveRepo.syncNotebookToDrive(nb.id)
                     }
-                    else -> pendingUploadNotebookId = nb.id
                 }
             },
             onDelete = {
@@ -1470,6 +1563,8 @@ fun LibraryScreen(
         DriveFileContextMenuDialog(
             file = file,
             allSources = enabledDriveSources,
+            isReadOnlySource = driveWorkspace.isReadOnlySource(file.parentFolderId),
+            readOnlyFolderIds = driveWorkspace.readOnlyFolderIds,
             onOpen = {
                 optionsDriveFile = null
                 handleTapDriveFile(file)

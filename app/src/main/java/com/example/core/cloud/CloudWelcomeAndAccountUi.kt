@@ -459,7 +459,8 @@ fun CloudMyAccountDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 22.dp)
+                .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             if (!state.isSignedIn) {
@@ -688,16 +689,23 @@ fun CloudMyAccountDialog(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f)
                         )
-                        TactileButton(
+                        OutlinedButton(
                             onClick = {
                                 accountManager.updateProfileDisplayName(profileNameDraft)
                                 localFeedback = "Nombre de perfil guardado"
                             },
-                            cornerRadius = 12.dp,
-                            lipDepth = 2.dp,
-                            modifier = Modifier.heightIn(min = 50.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("my_account_save_profile_name_btn")
                         ) {
-                            Icon(Icons.Rounded.Check, contentDescription = "Guardar nombre", modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Guardar", maxLines = 1)
                         }
                     }
                 }

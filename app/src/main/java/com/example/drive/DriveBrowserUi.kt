@@ -456,7 +456,7 @@ fun DriveEmptySetupCard(
             color = palette.ink
         )
         Text(
-            text = "Agrega carpetas de tu Google Drive para ver miniaturas de tus PDFs, DOCX, imágenes y cuadernos .luma, descargarlos bajo confirmación y sincronizar cambios entre dispositivos.",
+            text = "Inicia sesión con Google en Ajustes → Fuentes para crear o conectar automáticamente tu carpeta LUMA/ (Libros, Cuadernos, series y configuración) entre tus dispositivos.",
             style = MaterialTheme.typography.bodySmall,
             color = palette.inkMuted
         )
@@ -470,7 +470,7 @@ fun DriveEmptySetupCard(
         ) {
             Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Configurar en Ajustes → Fuentes", fontWeight = FontWeight.Bold)
+            Text("Ir a Ajustes → Fuentes", fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -915,6 +915,8 @@ fun DriveDownloadConfirmDialog(
 fun DriveFileContextMenuDialog(
     file: DriveFileEntity,
     allSources: List<DriveSourceEntity>,
+    isReadOnlySource: Boolean = false,
+    readOnlyFolderIds: Set<String> = emptySet(),
     onOpen: () -> Unit,
     onDownload: () -> Unit,
     onSync: () -> Unit,
@@ -977,9 +979,9 @@ fun DriveFileContextMenuDialog(
 
                 showMoveMode -> {
                     Text("Mover a otra fuente de Drive:", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.ink)
-                    val targets = allSources.filter { it.id != file.sourceId }
+                    val targets = allSources.filter { it.id != file.sourceId && it.folderId !in readOnlyFolderIds }
                     if (targets.isEmpty()) {
-                        Text("Agrega otra carpeta en Ajustes → Fuentes para mover archivos.", style = MaterialTheme.typography.bodySmall, color = palette.inkMuted)
+                        Text("No hay otra carpeta editable disponible como destino.", style = MaterialTheme.typography.bodySmall, color = palette.inkMuted)
                     } else {
                         for (src in targets) {
                             LumaCapsuleOptionRow(
@@ -1092,31 +1094,35 @@ fun DriveFileContextMenuDialog(
                                 testTag = "drive_ctx_download"
                             )
                         }
+                        if (!isReadOnlySource) {
+                            LumaCapsuleOptionRow(
+                                icon = Icons.Rounded.Sync,
+                                title = "Sincronizar",
+                                subtitle = "Subir cambios o refrescar con Drive",
+                                onClick = {
+                                    dismissAnim()
+                                    onSync()
+                                },
+                                testTag = "drive_ctx_sync"
+                            )
+                        }
+                    }
+                    if (!isReadOnlySource) {
                         LumaCapsuleOptionRow(
-                            icon = Icons.Rounded.Sync,
-                            title = "Sincronizar",
-                            subtitle = "Subir cambios o refrescar con Drive",
-                            onClick = {
-                                dismissAnim()
-                                onSync()
-                            },
-                            testTag = "drive_ctx_sync"
+                            icon = Icons.Rounded.DriveFileRenameOutline,
+                            title = "Renombrar",
+                            subtitle = "Cambiar nombre en Google Drive",
+                            onClick = { showRenameMode = true },
+                            testTag = "drive_ctx_rename"
+                        )
+                        LumaCapsuleOptionRow(
+                            icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                            title = "Mover a otra carpeta de LUMA",
+                            subtitle = "Trasladar entre Libros y Cuadernos",
+                            onClick = { showMoveMode = true },
+                            testTag = "drive_ctx_move"
                         )
                     }
-                    LumaCapsuleOptionRow(
-                        icon = Icons.Rounded.DriveFileRenameOutline,
-                        title = "Renombrar",
-                        subtitle = "Cambiar nombre en Google Drive",
-                        onClick = { showRenameMode = true },
-                        testTag = "drive_ctx_rename"
-                    )
-                    LumaCapsuleOptionRow(
-                        icon = Icons.AutoMirrored.Rounded.DriveFileMove,
-                        title = "Mover a otra fuente",
-                        subtitle = "Trasladar a otra carpeta conectada",
-                        onClick = { showMoveMode = true },
-                        testTag = "drive_ctx_move"
-                    )
                     if (file.isDownloadedLocally) {
                         LumaCapsuleOptionRow(
                             icon = Icons.Rounded.Storage,
@@ -1136,14 +1142,16 @@ fun DriveFileContextMenuDialog(
                         onClick = { showInfoMode = true },
                         testTag = "drive_ctx_info"
                     )
-                    LumaCapsuleOptionRow(
-                        icon = Icons.Rounded.DeleteForever,
-                        title = "Eliminar de Drive",
-                        subtitle = "Requiere doble confirmación",
-                        isDestructive = true,
-                        onClick = { confirmDeleteStep = 1 },
-                        testTag = "drive_ctx_delete_drive"
-                    )
+                    if (!isReadOnlySource) {
+                        LumaCapsuleOptionRow(
+                            icon = Icons.Rounded.DeleteForever,
+                            title = "Eliminar de Drive",
+                            subtitle = "Requiere doble confirmación",
+                            isDestructive = true,
+                            onClick = { confirmDeleteStep = 1 },
+                            testTag = "drive_ctx_delete_drive"
+                        )
+                    }
                 }
             }
         }

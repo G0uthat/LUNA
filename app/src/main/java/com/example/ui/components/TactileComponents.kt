@@ -82,7 +82,8 @@ fun TactileButton(
     Box(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
-            .padding(bottom = lipDepth)
+            .padding(bottom = lipDepth),
+        propagateMinConstraints = true
     ) {
         Box(
             modifier = Modifier
@@ -93,7 +94,6 @@ fun TactileButton(
         )
         Row(
             modifier = Modifier
-                .fillMaxWidth()
                 .defaultMinSize(minHeight = 48.dp)
                 .offset { IntOffset(0, pressOffsetState.value.roundToPx()) }
                 .clip(shape)

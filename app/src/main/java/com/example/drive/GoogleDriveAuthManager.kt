@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,9 +35,9 @@ class GoogleDriveAuthManager(
     fun buildAuthorizationIntent(): Result<Intent> {
         val clientId = vault.getClientId()
         if (clientId.isBlank()) {
-            android.util.Log.e(
-                "LumaCloudAuth",
-                "Google OAuth unavailable: VITE_GOOGLE_CLIENT_ID is missing or empty in .env / BuildConfig."
+            Log.e(
+                TAG,
+                "Google OAuth unavailable: neither ANDROID_GOOGLE_CLIENT_ID nor VITE_GOOGLE_CLIENT_ID is configured."
             )
             return Result.failure(
                 DriveApiException(
@@ -70,8 +71,13 @@ class GoogleDriveAuthManager(
             .addQueryParameter("code_challenge_method", "S256")
             .build()
 
+        Log.i(
+            TAG,
+            "Built Google OAuth PKCE authorization intent: redirectUri=$REDIRECT_URI, clientId=${com.example.core.cloud.CloudPublicConfig.maskClientId(clientId)}, scopes=[$scope], authHost=${authUrl.host}"
+        )
+
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl.toString())).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addCategory(Intent.CATEGORY_BROWSABLE)
         }
         return Result.success(intent)
     }
@@ -81,16 +87,29 @@ class GoogleDriveAuthManager(
      */
     suspend fun handleAuthorizationCallback(callbackUri: Uri): Result<String> = withContext(Dispatchers.IO) {
         val error = callbackUri.getQueryParameter("error")
+        val rawDesc = callbackUri.getQueryParameter("error_description").orEmpty()
+        val hasCode = !callbackUri.getQueryParameter("code").isNullOrBlank()
+        Log.i(
+            TAG,
+            "Handling OAuth callback: scheme=${callbackUri.scheme}, host=${callbackUri.host}, path=${callbackUri.path}, hasCode=$hasCode, error=$error"
+        )
         if (!error.isNullOrBlank()) {
             vault.consumePkceSession()
-            val desc = callbackUri.getQueryParameter("error_description").orEmpty().lowercase()
+            val desc = rawDesc.lowercase()
+            Log.e(
+                TAG,
+                "Google OAuth callback returned error=$error, description=$rawDesc, redirectUri=$REDIRECT_URI, clientId=${com.example.core.cloud.CloudPublicConfig.maskClientId(vault.getClientId())}"
+            )
             val friendly = when {
                 error == "popup_closed_by_user" || error == "user_cancelled" ->
                     "Cerraste la ventana de inicio de sesión antes de terminar."
                 error == "popup_blocked_by_browser" ->
                     "La ventana de Google fue bloqueada. Habilita las ventanas emergentes e intenta de nuevo."
+                error == "redirect_uri_mismatch" ||
+                    (error == "invalid_request" && (desc.contains("custom uri") || desc.contains("redirect"))) ->
+                    "El Client ID OAuth no acepta el redirect móvil ($REDIRECT_URI). Configura un cliente OAuth tipo Android para com.lord67.luma con Custom URI scheme habilitado."
                 error == "org_internal" || desc.contains("tester") || desc.contains("unverified") ->
-                    "Tu correo no está autorizado en modo pruebas. Pide acceso al desarrollador."
+                    "Tu correo no está autorizado en modo pruebas. Agrégalo como usuario de prueba en Google Cloud Console."
                 error == "access_denied" ->
                     "No se completó el acceso (permiso cancelado o correo aún no autorizado en modo pruebas)."
                 else ->
@@ -102,18 +121,23 @@ class GoogleDriveAuthManager(
         val code = callbackUri.getQueryParameter("code")
         val returnedState = callbackUri.getQueryParameter("state")
         if (code.isNullOrBlank() || returnedState.isNullOrBlank()) {
+            Log.e(TAG, "OAuth callback incomplete: hasCode=${!code.isNullOrBlank()}, hasState=${!returnedState.isNullOrBlank()}")
             return@withContext Result.failure(
                 DriveApiException(400, "Respuesta de autorización incompleta.", isAuthError = true)
             )
         }
 
         val session = vault.consumePkceSession()
-            ?: return@withContext Result.failure(
-                DriveApiException(400, "La sesión de inicio expiró. Intenta conectar nuevamente.", isAuthError = true)
-            )
+            ?: run {
+                Log.e(TAG, "OAuth PKCE session missing or expired in vault.")
+                return@withContext Result.failure(
+                    DriveApiException(400, "La sesión de inicio expiró. Intenta conectar nuevamente.", isAuthError = true)
+                )
+            }
 
         val (expectedState, codeVerifier) = session
         if (returnedState != expectedState) {
+            Log.e(TAG, "OAuth PKCE state mismatch.")
             return@withContext Result.failure(
                 DriveApiException(403, "Verificación de seguridad (state) inválida. Reintenta iniciar sesión.", isAuthError = true)
             )
@@ -176,7 +200,12 @@ class GoogleDriveAuthManager(
             httpClient.newCall(request).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
+                    val errCode = runCatching { JSONObject(raw).optString("error") }.getOrDefault("")
                     val desc = runCatching { JSONObject(raw).optString("error_description") }.getOrDefault("")
+                    Log.e(
+                        TAG,
+                        "Token exchange failed: http=${response.code}, error=$errCode, desc=$desc, redirectUri=$REDIRECT_URI, clientId=${com.example.core.cloud.CloudPublicConfig.maskClientId(clientId)}"
+                    )
                     return Result.failure(
                         DriveApiException(
                             httpCode = response.code,
@@ -302,6 +331,7 @@ class GoogleDriveAuthManager(
     }
 
     companion object {
+        private const val TAG = "LumaCloudAuth"
         const val REDIRECT_SCHEME = "com.lord67.luma"
         const val REDIRECT_HOST = "oauth2redirect"
         const val REDIRECT_URI = "$REDIRECT_SCHEME:/$REDIRECT_HOST"

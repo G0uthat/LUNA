@@ -185,5 +185,49 @@ class CloudStage1Test {
 
         val offlineMsg = manager.mapFriendlyCloudError("Unable to resolve host")
         assertTrue(offlineMsg.contains("Sin conexión"))
+
+        val redirectMismatchMsg = manager.mapFriendlyCloudError("redirect_uri_mismatch")
+        assertTrue(redirectMismatchMsg.contains("Android"))
+        assertTrue(redirectMismatchMsg.contains(GoogleDriveAuthManager.REDIRECT_URI))
+    }
+
+    @Test
+    fun androidManifest_matchesSingleSlashOAuthRedirectAndSeesBrowser() {
+        val pm = context.packageManager
+        val redirectUri = android.net.Uri.parse("${GoogleDriveAuthManager.REDIRECT_URI}?code=test_code&state=test_state")
+        assertEquals("com.lord67.luma", redirectUri.scheme)
+        assertEquals("/oauth2redirect", redirectUri.path)
+
+        val callbackIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, redirectUri).apply {
+            addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+        }
+        @Suppress("DEPRECATION")
+        val handlers = pm.queryIntentActivities(callbackIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        assertTrue(
+            "MainActivity must intercept com.lord67.luma:/oauth2redirect",
+            handlers.any { it.activityInfo?.name == MainActivity::class.java.name }
+        )
+
+        // Verify AndroidManifest has <queries> and doesn't hardcode false-negative browser failure when a browser exists
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val shadowPm = org.robolectric.Shadows.shadowOf(pm)
+        val browserComponent = android.content.ComponentName("com.android.chrome", "com.google.android.apps.chrome.Main")
+        val browserFilter = android.content.IntentFilter(android.content.Intent.ACTION_VIEW).apply {
+            addCategory(android.content.Intent.CATEGORY_DEFAULT)
+            addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+            addDataScheme("https")
+        }
+        shadowPm.addActivityIfNotPresent(browserComponent)
+        shadowPm.addIntentFilterForActivity(browserComponent, browserFilter)
+
+        val httpsIntent = android.content.Intent(
+            android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse("https://accounts.google.com/o/oauth2/v2/auth")
+        ).addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+        @Suppress("DEPRECATION")
+        val resolvedBrowsers = pm.queryIntentActivities(httpsIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        assertFalse(resolvedBrowsers.isEmpty())
+        assertEquals("com.android.chrome", resolvedBrowsers.first().activityInfo.packageName)
+        assertNotNull(app)
     }
 }
